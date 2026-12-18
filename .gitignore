@@ -1,0 +1,10 @@
+/.scratch/
+/dist/
+__pycache__/
+*.img
+*.fit
+*.db
+*.key
+*.pem
+*.pfx
+.env

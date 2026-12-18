@@ -1,0 +1,3574 @@
+diff --git a/build/cross/patches/0002-rk3288-mjpeg-nv12-postprocess.patch b/build/cross/patches/0002-rk3288-mjpeg-nv12-postprocess.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..c463a4870913f187d45d487355d2923028990441
+--- /dev/null
++++ b/build/cross/patches/0002-rk3288-mjpeg-nv12-postprocess.patch
+@@ -0,0 +1,30 @@
++--- a/libavcodec/rkmppdec.c
+++++ b/libavcodec/rkmppdec.c
++@@ -181,7 +181,7 @@
++     RKMPPDecContext *r = avctx->priv_data;
++     MppCodingType coding_type = MPP_VIDEO_CodingUnused;
++     const char *opts_env = NULL;
++-    char soc_name[MAX_SOC_NAME_LENGTH];
+++    char soc_name[MAX_SOC_NAME_LENGTH] = {0};
++     int ret, is_fmt_supported = 0;
++     enum AVPixelFormat pix_fmts[3] = { AV_PIX_FMT_DRM_PRIME,
++                                        AV_PIX_FMT_NV12,
++@@ -271,7 +271,18 @@
++     }
++ 
++     if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+++        MppFrameFormat output_fmt = MPP_FMT_YUV420SP;
+++
++         r->buf_mode = RKMPP_DEC_HALF_INTERNAL;
+++
+++        // VEPU1 cannot consume NV16. Let VDPU1's JPEG post-processor
+++        // do the 4:2:2 to 4:2:0 conversion before exporting the DMA buffer.
+++        read_soc_name(avctx, soc_name, sizeof(soc_name));
+++        if (strstr(soc_name, "rockchip,rk3288")) {
+++            ret = r->mapi->control(r->mctx, MPP_DEC_SET_OUTPUT_FORMAT, &output_fmt);
+++            if (ret != MPP_OK)
+++                av_log(avctx, AV_LOG_WARNING, "RK3288 JPEG NV12 post-processing unavailable: %d\n", ret);
+++        }
++ 
++         /* Misc buffer group: for info change frame and bitstream only */
++         ret = mpp_buffer_group_get_internal(&r->buf_group_misc, MPP_BUFFER_TYPE_DRM |
+diff --git a/libs/hwcodec/cpp/ffmpeg_hw/ffmpeg_hw_mjpeg_h26x.cpp b/libs/hwcodec/cpp/ffmpeg_hw/ffmpeg_hw_mjpeg_h26x.cpp
+index b89cf3b4cde33e7ee4eccb06db0de4fb36d09498..66e35b59a02e4bbfefabbcd12047034b62c11bc4 100644
+--- a/libs/hwcodec/cpp/ffmpeg_hw/ffmpeg_hw_mjpeg_h26x.cpp
++++ b/libs/hwcodec/cpp/ffmpeg_hw/ffmpeg_hw_mjpeg_h26x.cpp
+@@ -8,6 +8,7 @@ extern "C" {
+ #include <libavutil/opt.h>
+ }
+ 
++#include <fstream>
+ #include <string>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -40,6 +41,9 @@ struct FfmpegHwMjpegH26xCtx {
+   AVCodecContext *enc_ctx = nullptr;
+   AVPacket *dec_pkt = nullptr;
+   AVFrame *dec_frame = nullptr;
++  AVFrame *nv12_frame = nullptr;
++  bool rk3288 = false;
++  bool convert_nv16 = false;
+   AVPacket *enc_pkt = nullptr;
+   AVBufferRef *hw_device_ctx = nullptr;
+   AVBufferRef *hw_frames_ctx = nullptr;
+@@ -129,6 +133,82 @@ static int init_decoder(FfmpegHwMjpegH26xCtx *ctx) {
+   return 0;
+ }
+ 
++static bool is_rk3288() {
++  std::ifstream compatible("/sys/firmware/devicetree/base/compatible",
++                           std::ios::binary);
++  std::string entry;
++  while (std::getline(compatible, entry, '\0')) {
++    if (entry == "rockchip,rk3288")
++      return true;
++  }
++  return false;
++}
++
++// VEPU1 requires 4:2:0 input. Map the linear NV16 decoder buffer and
++// resample only the vertical chroma dimension, preserving the luma.
++static int convert_nv16_to_nv12(FfmpegHwMjpegH26xCtx *ctx) {
++  const AVFrame *decoded = ctx->dec_frame;
++  const int width = decoded->width;
++  const int height = decoded->height;
++  if (width <= 0 || height <= 0 || (width & 1) || (height & 1))
++    return AVERROR(EINVAL);
++
++  if (!ctx->nv12_frame) {
++    ctx->nv12_frame = av_frame_alloc();
++    if (!ctx->nv12_frame)
++      return AVERROR(ENOMEM);
++  }
++  AVFrame *dest = ctx->nv12_frame;
++  if (!dest->buf[0] || dest->width != width || dest->height != height) {
++    av_frame_unref(dest);
++    dest->format = AV_PIX_FMT_NV12;
++    dest->width = width;
++    dest->height = height;
++    const int ret = av_frame_get_buffer(dest, 64);
++    if (ret < 0)
++      return ret;
++  }
++  int ret = av_frame_make_writable(dest);
++  if (ret < 0)
++    return ret;
++
++  AVFrame *mapped = av_frame_alloc();
++  if (!mapped)
++    return AVERROR(ENOMEM);
++  mapped->format = AV_PIX_FMT_NV16;
++  ret = av_hwframe_map(mapped, decoded, AV_HWFRAME_MAP_READ);
++  if (ret < 0) {
++    av_frame_unref(mapped);
++    mapped->format = AV_PIX_FMT_NV16;
++    ret = av_hwframe_transfer_data(mapped, decoded, 0);
++  }
++  if (ret >= 0 &&
++      (!mapped->data[0] || !mapped->data[1] ||
++       mapped->linesize[0] < width || mapped->linesize[1] < width))
++    ret = AVERROR_INVALIDDATA;
++  if (ret >= 0) {
++    for (int row = 0; row < height; ++row) {
++      memcpy(dest->data[0] + row * dest->linesize[0],
++             mapped->data[0] + row * mapped->linesize[0], width);
++    }
++    for (int row = 0; row < height / 2; ++row) {
++      const uint8_t *top = mapped->data[1] + 2 * row * mapped->linesize[1];
++      const uint8_t *bottom = top + mapped->linesize[1];
++      uint8_t *uv = dest->data[1] + row * dest->linesize[1];
++      for (int col = 0; col < width; ++col)
++        uv[col] = (static_cast<unsigned>(top[col]) + bottom[col] + 1) / 2;
++    }
++    dest->color_range = decoded->color_range;
++    dest->colorspace = decoded->colorspace;
++    dest->color_primaries = decoded->color_primaries;
++    dest->color_trc = decoded->color_trc;
++    dest->chroma_location = decoded->chroma_location;
++    dest->sample_aspect_ratio = decoded->sample_aspect_ratio;
++  }
++  av_frame_free(&mapped);
++  return ret;
++}
++
+ static int init_encoder(FfmpegHwMjpegH26xCtx *ctx, AVBufferRef *frames_ctx) {
+   const AVCodec *enc = avcodec_find_encoder_by_name(ctx->enc_name.c_str());
+   if (!enc) {
+@@ -153,7 +233,7 @@ static int init_encoder(FfmpegHwMjpegH26xCtx *ctx, AVBufferRef *frames_ctx) {
+   ctx->enc_ctx->bit_rate = (int64_t)ctx->bitrate_kbps * 1000;
+   ctx->enc_ctx->gop_size = ctx->gop > 0 ? ctx->gop : ctx->fps;
+   ctx->enc_ctx->max_b_frames = 0;
+-  ctx->enc_ctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
++  ctx->enc_ctx->pix_fmt = ctx->convert_nv16 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_DRM_PRIME;
+   ctx->enc_ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
+ 
+   if (frames_ctx) {
+@@ -180,7 +260,9 @@ static int init_encoder(FfmpegHwMjpegH26xCtx *ctx, AVBufferRef *frames_ctx) {
+   AVDictionary *opts = nullptr;
+   av_dict_set(&opts, "rc_mode", "CBR", 0);
+   if (enc->id == AV_CODEC_ID_H264) {
+-    av_dict_set(&opts, "profile", "high", 0);
++    av_dict_set(&opts, "profile", ctx->rk3288 ? "baseline" : "high", 0);
++    if (ctx->rk3288)
++      ctx->enc_ctx->level = 41;
+   } else if (enc->id == AV_CODEC_ID_HEVC) {
+     av_dict_set(&opts, "profile", "main", 0);
+   }
+@@ -240,6 +322,7 @@ extern "C" FfmpegHwMjpegH26x* ffmpeg_hw_mjpeg_h26x_new(const char* dec_name,
+   auto *ctx = new FfmpegHwMjpegH26xCtx();
+   ctx->dec_name = dec_name;
+   ctx->enc_name = enc_name;
++  ctx->rk3288 = ctx->enc_name == "h264_rkmpp" && is_rk3288();
+   ctx->width = width;
+   ctx->height = height;
+   ctx->fps = fps > 0 ? fps : 30;
+@@ -304,26 +387,42 @@ extern "C" int ffmpeg_hw_mjpeg_h26x_encode(FfmpegHwMjpegH26x* handle,
+       return -1;
+     }
+ 
++    AVBufferRef *frames = ctx->dec_frame->hw_frames_ctx;
++    if (!frames) {
++      set_last_error("Decoder returned frame without hw_frames_ctx");
++      av_frame_unref(ctx->dec_frame);
++      return -1;
++    }
++    const auto *hw_frames = reinterpret_cast<const AVHWFramesContext *>(frames->data);
++    const bool convert_nv16 = ctx->rk3288 && hw_frames->sw_format == AV_PIX_FMT_NV16;
++    if (ctx->enc_ctx && ctx->convert_nv16 != convert_nv16)
++      free_encoder(ctx);
++    ctx->convert_nv16 = convert_nv16;
++
+     if (!ctx->enc_ctx) {
+-      if (!ctx->dec_frame->hw_frames_ctx) {
+-        set_last_error("Decoder returned frame without hw_frames_ctx");
++      if (init_encoder(ctx, convert_nv16 ? nullptr : frames) != 0) {
+         av_frame_unref(ctx->dec_frame);
+         return -1;
+       }
+-      if (init_encoder(ctx, ctx->dec_frame->hw_frames_ctx) != 0) {
++      if (convert_nv16)
++        LOG_INFO("RK3288: converting VDPU1 NV16 output to NV12 for VEPU1");
++      else if (ctx->rk3288 && hw_frames->sw_format == AV_PIX_FMT_NV12)
++        LOG_INFO("RK3288: passing VDPU1 NV12 DMA buffers directly to VEPU1");
++    }
++
++    AVFrame *send_frame = ctx->dec_frame;
++    if (convert_nv16) {
++      ret = convert_nv16_to_nv12(ctx);
++      if (ret < 0) {
++        set_last_error(make_err("NV16 to NV12 conversion failed", ret));
+         av_frame_unref(ctx->dec_frame);
+         return -1;
+       }
++      send_frame = ctx->nv12_frame;
++      send_frame->pict_type = AV_PICTURE_TYPE_NONE;
+     }
+-
+-    AVFrame *send_frame = ctx->dec_frame;
+-    AVFrame *tmp = nullptr;
+     if (ctx->force_keyframe) {
+-      tmp = av_frame_clone(send_frame);
+-      if (tmp) {
+-        tmp->pict_type = AV_PICTURE_TYPE_I;
+-        send_frame = tmp;
+-      }
++      send_frame->pict_type = AV_PICTURE_TYPE_I;
+       ctx->force_keyframe = false;
+     }
+ 
+@@ -338,9 +437,6 @@ extern "C" int ffmpeg_hw_mjpeg_h26x_encode(FfmpegHwMjpegH26x* handle,
+     send_frame->pts = pts_ms; // time_base is ms
+ 
+     ret = avcodec_send_frame(ctx->enc_ctx, send_frame);
+-    if (tmp) {
+-      av_frame_free(&tmp);
+-    }
+     if (ret < 0) {
+       std::string detail = "avcodec_send_frame failed";
+       if (send_frame) {
+@@ -419,7 +515,7 @@ extern "C" int ffmpeg_hw_mjpeg_h26x_reconfigure(FfmpegHwMjpegH26x* handle,
+     return -1;
+   }
+   auto *ctx = reinterpret_cast<FfmpegHwMjpegH26xCtx*>(handle);
+-  if (!ctx->enc_ctx || !ctx->hw_frames_ctx) {
++  if (!ctx->enc_ctx || (!ctx->convert_nv16 && !ctx->hw_frames_ctx)) {
+     set_last_error("Encoder not initialized for reconfigure");
+     return -1;
+   }
+@@ -455,6 +551,7 @@ extern "C" void ffmpeg_hw_mjpeg_h26x_free(FfmpegHwMjpegH26x* handle) {
+ 
+   if (ctx->dec_pkt) av_packet_free(&ctx->dec_pkt);
+   if (ctx->dec_frame) av_frame_free(&ctx->dec_frame);
++  av_frame_free(&ctx->nv12_frame);
+   if (ctx->enc_pkt) av_packet_free(&ctx->enc_pkt);
+ 
+   if (ctx->dec_ctx) avcodec_free_context(&ctx->dec_ctx);
+diff --git a/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf.cpp b/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf.cpp
+index 74c136218c260f65f39e4ebfa9762c0b18e1ae67..f19da62970991f05db683746ea214b78dabff639 100644
+--- a/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf.cpp
++++ b/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf.cpp
+@@ -3,6 +3,8 @@
+ #include <cstdio>
+ #include <limits>
+ #include <new>
++#include <cstring>
++#include <memory>
+ #include "rkmpp_dma_jpeg.h"
+ 
+ // Native MPP is already linked by the ARM FFmpeg/RKMPP build. Keep this
+@@ -12,6 +14,8 @@
+ #include <cerrno>
+ #include <linux/dma-buf.h>
+ #include <sys/ioctl.h>
++#include <fcntl.h>
++#include <unistd.h>
+ extern "C" {
+ #include <rockchip/rk_mpi.h>
+ #include <rockchip/mpp_buffer.h>
+@@ -23,6 +27,13 @@ extern "C" {
+ }
+ #endif
+ 
++#if defined(HAVE_MPP_DMA) && __has_include(<turbojpeg.h>) && __has_include(<libyuv/convert.h>)
++#define HAVE_DMA_JPEG_WORKER 1
++#include <turbojpeg.h>
++#include <libyuv/convert.h>
++#include <libyuv/convert_from.h>
++#endif
++
+ static thread_local char dma_error[192] = {};
+ static int fail(const char *operation, int code) {
+     std::snprintf(dma_error, sizeof(dma_error), "%s (ret=%d)", operation, code);
+@@ -39,7 +50,7 @@ struct RkmppDmaEncoder {
+     std::array<size_t, 16> capacities{};
+     size_t count = 0;
+     size_t minimum = 0;
+-    int width = 0, height = 0, stride = 0;
++    int width = 0, height = 0, stride = 0, vstride = 0;
+     MppFrameFormat format = MPP_FMT_YUV420SP;
+     bool jpeg = false;
+     MppCtx decoder = nullptr;
+@@ -91,19 +102,24 @@ extern "C" int rkmpp_dma_reconfigure(RkmppDmaEncoder *e, int kbps, int gop) {
+     if (!set_cfg(e, "rc:bps_target", bps) ||
+         !set_cfg(e, "rc:bps_max", bps + bps / 16) ||
+         !set_cfg(e, "rc:bps_min", bps - bps / 16) ||
+-        !set_cfg(e, "rc:gop", gop)) return -1;
++        !set_cfg(e, "rc:gop", gop) ||
++        !set_cfg(e, "rc:qp_init", 23) ||
++        !set_cfg(e, "rc:qp_min", 0) ||
++        !set_cfg(e, "rc:qp_max", 48) ||
++        !set_cfg(e, "rc:qp_min_i", 0) ||
++        !set_cfg(e, "rc:qp_max_i", 48)) return -1;
+     int ret = e->api->control(e->ctx, MPP_ENC_SET_CFG, e->cfg);
+     return ret ? fail("MPP_ENC_SET_CFG", ret) : 0;
+ }
+ 
+ extern "C" RkmppDmaEncoder *rkmpp_dma_new(
+-    int width, int height, int stride, int format, int codec, int fps,
++    int width, int height, int stride, int vstride, int format, int codec, int fps,
+     int kbps, int gop, const int *fds, const size_t *sizes, size_t count) {
+     if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+-        (width & 1) || (height & 1) || format < 0 || format > 4 ||
++        (width & 1) || (height & 1) || format < 0 || format > 5 || vstride < height || vstride > 8192 ||
+         codec < 0 || codec > 1 || fps <= 0 || fps > 240 ||
+-        (format != 4 && stride < width * (format == 1 || format == 3 ? 3 : format == 2 ? 2 : 1)) ||
+-        (format == 2 && stride % 16 != 0) || !fds || !sizes || !count || count > 16) {
++        (format != 4 && stride < width * (format == 1 || format == 3 ? 3 : (format == 2 || format == 5) ? 2 : 1)) ||
++        ((format == 2 || format == 5) && stride % 16 != 0) || !fds || !sizes || !count || count > 16) {
+         fail("invalid DMA frame layout", -1); return nullptr;
+     }
+     auto *e = new (std::nothrow) RkmppDmaEncoder;
+@@ -111,8 +127,9 @@ extern "C" RkmppDmaEncoder *rkmpp_dma_new(
+     e->width = width; e->height = height; e->stride = stride; e->count = count;
+     e->jpeg = format == 4;
+     if (e->jpeg) e->stride = stride = (width + 15) & ~15;
+-    const int vstride = e->jpeg ? (height + 15) & ~15 : height;
+-    e->format = format == 3 ? MPP_FMT_RGB888 : format == 2 ? MPP_FMT_YUV422_YUYV : format == 1 ? MPP_FMT_BGR888 : MPP_FMT_YUV420SP;
++    if (e->jpeg) vstride = (height + 15) & ~15;
++    e->vstride = vstride;
++    e->format = format == 5 ? MPP_FMT_YUV422_UYVY : format == 3 ? MPP_FMT_RGB888 : format == 2 ? MPP_FMT_YUV422_YUYV : format == 1 ? MPP_FMT_BGR888 : MPP_FMT_YUV420SP;
+     auto abort_init = [e](const char *op, int ret) -> RkmppDmaEncoder * {
+         fail(op, ret); delete e; return nullptr;
+     };
+@@ -140,7 +157,9 @@ extern "C" RkmppDmaEncoder *rkmpp_dma_new(
+     }
+     // Match the browser-friendly baseline profile used by the existing RKMPP
+     // byte encoder, rather than inheriting MPP's High-profile default.
+-    const int level = int64_t(width) * height * fps <= int64_t(1920) * 1080 * 60 ? 42 : 52;
++    const auto pixels_per_second = int64_t(width) * height * fps;
++    const int level = pixels_per_second <= int64_t(1920) * 1080 * 30 ? 41 :
++                      pixels_per_second <= int64_t(1920) * 1080 * 60 ? 42 : 52;
+     if (!codec && (!set_cfg(e, "h264:profile", 66) || !set_cfg(e, "h264:level", level) ||
+                    !set_cfg(e, "h264:cabac_en", 0) || !set_cfg(e, "h264:trans8x8", 0))) {
+         delete e; return nullptr;
+@@ -150,9 +169,9 @@ extern "C" RkmppDmaEncoder *rkmpp_dma_new(
+     ret = e->api->control(e->ctx, MPP_ENC_SET_HEADER_MODE, &mode);
+     if (ret) return abort_init("MPP_ENC_SET_HEADER_MODE", ret);
+     // Reject arithmetic overflow even on 32-bit ARM; stride is supplied by a driver.
+-    if (size_t(stride) > std::numeric_limits<size_t>::max() / size_t(height))
++    if (size_t(stride) > std::numeric_limits<size_t>::max() / size_t(vstride))
+         return abort_init("DMA buffer size overflow", -1);
+-    size_t minimum = size_t(stride) * height;
++    size_t minimum = size_t(stride) * vstride;
+     if (format == 0) {
+         if (minimum > std::numeric_limits<size_t>::max() / 3)
+             return abort_init("DMA buffer size overflow", -1);
+@@ -299,7 +318,7 @@ extern "C" int rkmpp_dma_encode(RkmppDmaEncoder *e, size_t index, size_t bytes_u
+         ret = mpp_frame_init(&frame);
+         if (ret) return abort_encode("mpp_frame_init", ret);
+         mpp_frame_set_width(frame, e->width); mpp_frame_set_height(frame, e->height);
+-        mpp_frame_set_hor_stride(frame, e->stride); mpp_frame_set_ver_stride(frame, e->height);
++        mpp_frame_set_hor_stride(frame, e->stride); mpp_frame_set_ver_stride(frame, e->vstride);
+         mpp_frame_set_fmt(frame, e->format);
+         mpp_frame_set_buffer(frame, e->buffers[index]);
+     }
+@@ -319,7 +338,7 @@ extern "C" int rkmpp_dma_encode(RkmppDmaEncoder *e, size_t index, size_t bytes_u
+ }
+ extern "C" void rkmpp_dma_free(RkmppDmaEncoder *e) { delete e; }
+ #else
+-extern "C" RkmppDmaEncoder *rkmpp_dma_new(int,int,int,int,int,int,int,int,const int*,const size_t*,size_t) {
++extern "C" RkmppDmaEncoder *rkmpp_dma_new(int,int,int,int,int,int,int,int,int,const int*,const size_t*,size_t) {
+     fail("RKMPP DMA support not built", -1); return nullptr;
+ }
+ extern "C" int rkmpp_dma_encode(RkmppDmaEncoder*,size_t,size_t,int,int64_t,int,const uint8_t**,size_t*) { return -1; }
+@@ -327,3 +346,115 @@ extern "C" int rkmpp_dma_reconfigure(RkmppDmaEncoder*,int,int) { return -1; }
+ extern "C" void rkmpp_dma_free(RkmppDmaEncoder*) {}
+ #endif
+ extern "C" const char *rkmpp_dma_error(void) { return dma_error; }
++
++#ifdef HAVE_MPP_DMA
++struct RkmppOwnedBuffer {
++    MppBufferGroup group = nullptr;
++    MppBuffer buffer = nullptr;
++    ~RkmppOwnedBuffer() {
++        if (buffer) mpp_buffer_put(buffer);
++        if (group) mpp_buffer_group_put(group);
++    }
++};
++
++extern "C" RkmppOwnedBuffer *rkmpp_buffer_new(size_t size) {
++    auto slot = std::unique_ptr<RkmppOwnedBuffer>(new (std::nothrow) RkmppOwnedBuffer);
++    if (!slot) { fail("allocate DMA buffer owner", -1); return nullptr; }
++    int ret = mpp_buffer_group_get_internal(
++        &slot->group, static_cast<MppBufferType>(MPP_BUFFER_TYPE_DRM | MPP_BUFFER_FLAGS_DMA32 | MPP_BUFFER_FLAGS_CACHABLE));
++    if (!ret) ret = mpp_buffer_get(slot->group, &slot->buffer, size);
++    if (ret) { fail("allocate MPP DMA buffer", ret); return nullptr; }
++    return slot.release();
++}
++
++extern "C" int rkmpp_buffer_fd(const RkmppOwnedBuffer *buffer) {
++    const int fd = fcntl(mpp_buffer_get_fd(buffer->buffer), F_DUPFD_CLOEXEC, 0);
++    return fd < 0 ? fail("duplicate MPP DMA buffer fd", errno) : fd;
++}
++
++extern "C" uint8_t *rkmpp_buffer_begin_write(RkmppOwnedBuffer *buffer) {
++    auto *data = static_cast<uint8_t *>(mpp_buffer_get_ptr(buffer->buffer));
++    if (!data) { fail("map MPP DMA buffer", -1); return nullptr; }
++    const int ret = mpp_buffer_sync_begin(buffer->buffer);
++    if (ret) { fail("begin MPP DMA write", ret); return nullptr; }
++    return data;
++}
++
++extern "C" int rkmpp_buffer_end_write(RkmppOwnedBuffer *buffer) {
++    const int ret = mpp_buffer_sync_end(buffer->buffer);
++    return ret ? fail("end MPP DMA write", ret) : 0;
++}
++
++extern "C" void rkmpp_buffer_free(RkmppOwnedBuffer *buffer) { delete buffer; }
++#else
++extern "C" RkmppOwnedBuffer *rkmpp_buffer_new(size_t) {
++    fail("MPP DMA allocator unavailable", -1); return nullptr;
++}
++extern "C" int rkmpp_buffer_fd(const RkmppOwnedBuffer *) { return -1; }
++extern "C" uint8_t *rkmpp_buffer_begin_write(RkmppOwnedBuffer *) { return nullptr; }
++extern "C" int rkmpp_buffer_end_write(RkmppOwnedBuffer *) { return -1; }
++extern "C" void rkmpp_buffer_free(RkmppOwnedBuffer *) {}
++#endif
++
++#ifdef HAVE_DMA_JPEG_WORKER
++struct RkmppJpegWorker {
++    tjhandle decoder = nullptr;
++    int width = 0, height = 0;
++    std::unique_ptr<uint8_t[]> scratch;
++    ~RkmppJpegWorker() { if (decoder) tjDestroy(decoder); }
++};
++
++extern "C" RkmppJpegWorker *rkmpp_jpeg_worker_new(int width, int height) {
++    if (width != 1920 || height != 1080) {
++        fail("JPEG worker requires 1920x1080", -1); return nullptr;
++    }
++    auto worker = std::unique_ptr<RkmppJpegWorker>(new (std::nothrow) RkmppJpegWorker);
++    if (!worker) { fail("allocate JPEG worker", -1); return nullptr; }
++    worker->decoder = tjInitDecompress();
++    worker->scratch.reset(new (std::nothrow) uint8_t[size_t(width) * height * 2]);
++    if (!worker->decoder || !worker->scratch) { fail("initialize JPEG worker", -1); return nullptr; }
++    worker->width = width; worker->height = height;
++    return worker.release();
++}
++
++extern "C" int rkmpp_jpeg_worker_decode(RkmppJpegWorker *worker, const uint8_t *jpeg, size_t size,
++                                       uint8_t *dst, size_t capacity, int stride, int vstride) {
++    const int w = worker->width, h = worker->height;
++    if (stride < w || vstride < h || capacity < size_t(stride) * vstride * 3 / 2)
++        return fail("invalid NV12 output layout", -1);
++    int width, height, sampling, colorspace;
++    int ret = tjDecompressHeader3(worker->decoder, jpeg, size, &width, &height, &sampling, &colorspace);
++    if (ret || width != w || height != h || colorspace != TJCS_YCbCr ||
++        (sampling != TJSAMP_422 && sampling != TJSAMP_420))
++        return fail("expected 1080p YCbCr 4:2:2 or 4:2:0 JPEG", ret);
++    const size_t pixels = size_t(w) * h;
++    uint8_t *planes[3] = { worker->scratch.get(), worker->scratch.get() + pixels,
++                           worker->scratch.get() + pixels * 3 / 2 };
++    int lines[3] = { w, w / 2, w / 2 };
++    ret = tjDecompressToYUVPlanes(worker->decoder, jpeg, size, planes, w, lines, h, 0);
++    if (ret) return fail("libjpeg-turbo decode", ret);
++    auto *uv = dst + size_t(stride) * vstride;
++    if (sampling == TJSAMP_422) {
++        // This libyuv revision exposes the VU variant. Swapping its inputs yields UV.
++        ret = libyuv::I422ToNV21(planes[0], w, planes[2], w / 2, planes[1], w / 2,
++                                 dst, stride, uv, stride, w, h);
++    } else {
++        ret = libyuv::I420ToNV12(planes[0], w, planes[1], w / 2, planes[2], w / 2,
++                                 dst, stride, uv, stride, w, h);
++    }
++    if (ret) return fail("libyuv NV12 conversion", ret);
++    for (int row = h; row < vstride; ++row)
++        std::memcpy(dst + size_t(row) * stride, dst + size_t(h - 1) * stride, stride);
++    for (int row = h / 2; row < vstride / 2; ++row)
++        std::memcpy(uv + size_t(row) * stride, uv + size_t(h / 2 - 1) * stride, stride);
++    return 0;
++}
++
++extern "C" void rkmpp_jpeg_worker_free(RkmppJpegWorker *worker) { delete worker; }
++#else
++extern "C" RkmppJpegWorker *rkmpp_jpeg_worker_new(int,int) {
++    fail("TurboJPEG/libyuv DMA worker unavailable", -1); return nullptr;
++}
++extern "C" int rkmpp_jpeg_worker_decode(RkmppJpegWorker*,const uint8_t*,size_t,uint8_t*,size_t,int,int) { return -1; }
++extern "C" void rkmpp_jpeg_worker_free(RkmppJpegWorker*) {}
++#endif
+diff --git a/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf_ffi.h b/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf_ffi.h
+index a72ef612854abea09962b2fcf3e3f27cfe892263..540d1b74ec900f12ab1852b62b6ebb803e5503e1 100644
+--- a/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf_ffi.h
++++ b/libs/hwcodec/cpp/ffmpeg_hw/rkmpp_dmabuf_ffi.h
+@@ -7,9 +7,9 @@ extern "C" {
+ #endif
+ 
+ typedef struct RkmppDmaEncoder RkmppDmaEncoder;
+-// format: 0=NV12, 1=BGR24, 2=YUYV, 3=RGB24 (byte stride), 4=MJPEG (stride ignored).
++// format: 0=NV12, 1=BGR24, 2=YUYV, 3=RGB24, 4=MJPEG, 5=UYVY. Stride is in bytes.
+ // codec: 0=H264, 1=HEVC. MJPEG is decoded to hardware NV12, then encoded.
+-RkmppDmaEncoder *rkmpp_dma_new(int width, int height, int stride, int format,
++RkmppDmaEncoder *rkmpp_dma_new(int width, int height, int stride, int vstride, int format,
+                               int codec, int fps, int kbps, int gop,
+                               const int *fds, const size_t *sizes, size_t count);
+ // Synchronous input-completion boundary. On failure the encoder is destroyed
+@@ -25,6 +25,18 @@ int rkmpp_dma_encode(RkmppDmaEncoder *encoder, size_t index, size_t bytes_used,
+ int rkmpp_dma_reconfigure(RkmppDmaEncoder *encoder, int kbps, int gop);
+ void rkmpp_dma_free(RkmppDmaEncoder *encoder);
+ const char *rkmpp_dma_error(void);
++typedef struct RkmppOwnedBuffer RkmppOwnedBuffer;
++RkmppOwnedBuffer *rkmpp_buffer_new(size_t size);
++int rkmpp_buffer_fd(const RkmppOwnedBuffer *buffer);
++uint8_t *rkmpp_buffer_begin_write(RkmppOwnedBuffer *buffer);
++int rkmpp_buffer_end_write(RkmppOwnedBuffer *buffer);
++void rkmpp_buffer_free(RkmppOwnedBuffer *buffer);
++
++typedef struct RkmppJpegWorker RkmppJpegWorker;
++RkmppJpegWorker *rkmpp_jpeg_worker_new(int width, int height);
++int rkmpp_jpeg_worker_decode(RkmppJpegWorker *worker, const uint8_t *jpeg, size_t size,
++                            uint8_t *dst, size_t capacity, int stride, int vstride);
++void rkmpp_jpeg_worker_free(RkmppJpegWorker *worker);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/libs/hwcodec/src/rkmpp_dmabuf.rs b/libs/hwcodec/src/rkmpp_dmabuf.rs
+index 58a023940dd489e56e411bb147970c47946e80f4..3f2c2356db31db677d805fb5f9c4553851e08b48 100644
+--- a/libs/hwcodec/src/rkmpp_dmabuf.rs
++++ b/libs/hwcodec/src/rkmpp_dmabuf.rs
+@@ -2,7 +2,7 @@
+ //! Unlike the byte-slice encoder this never reads raw pixels on the CPU.
+ 
+ use std::ffi::{c_char, c_int, c_void, CStr};
+-use std::os::fd::{AsRawFd, OwnedFd};
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ use std::ptr::NonNull;
+ 
+ unsafe extern "C" {
+@@ -10,6 +10,7 @@ unsafe extern "C" {
+         width: c_int,
+         height: c_int,
+         stride: c_int,
++        vstride: c_int,
+         format: c_int,
+         codec: c_int,
+         fps: c_int,
+@@ -32,6 +33,22 @@ unsafe extern "C" {
+     fn rkmpp_dma_reconfigure(encoder: *mut c_void, kbps: c_int, gop: c_int) -> c_int;
+     fn rkmpp_dma_free(encoder: *mut c_void);
+     fn rkmpp_dma_error() -> *const c_char;
++    fn rkmpp_buffer_new(size: usize) -> *mut c_void;
++    fn rkmpp_buffer_fd(buffer: *const c_void) -> c_int;
++    fn rkmpp_buffer_begin_write(buffer: *mut c_void) -> *mut u8;
++    fn rkmpp_buffer_end_write(buffer: *mut c_void) -> c_int;
++    fn rkmpp_buffer_free(buffer: *mut c_void);
++    fn rkmpp_jpeg_worker_new(width: c_int, height: c_int) -> *mut c_void;
++    fn rkmpp_jpeg_worker_decode(
++        worker: *mut c_void,
++        jpeg: *const u8,
++        size: usize,
++        dst: *mut u8,
++        capacity: usize,
++        stride: c_int,
++        vstride: c_int,
++    ) -> c_int;
++    fn rkmpp_jpeg_worker_free(worker: *mut c_void);
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -42,12 +59,14 @@ pub enum DmaFormat {
+     Yuyv = 2,
+     Rgb24 = 3,
+     Mjpeg = 4,
++    Uyvy = 5,
+ }
+ 
+ pub struct DmaEncoderConfig {
+     pub width: u32,
+     pub height: u32,
+     pub stride: u32,
++    pub vertical_stride: u32,
+     pub format: DmaFormat,
+     pub hevc: bool,
+     pub fps: u32,
+@@ -83,6 +102,7 @@ impl DmaEncoder {
+             config.width,
+             config.height,
+             config.stride,
++            config.vertical_stride,
+             config.fps,
+             config.bitrate_kbps,
+             config.gop,
+@@ -96,6 +116,7 @@ impl DmaEncoder {
+                 config.width as _,
+                 config.height as _,
+                 config.stride as _,
++                config.vertical_stride as _,
+                 config.format as c_int,
+                 config.hevc as _,
+                 config.fps as _,
+@@ -178,6 +199,97 @@ impl Drop for DmaEncoder {
+     }
+ }
+ 
++pub struct DmaBuffer {
++    handle: NonNull<c_void>,
++    capacity: usize,
++}
++
++// A slot may move between threads, but its pixels can only be written through
++// an exclusive reference. The caller keeps the slot leased during encoding.
++unsafe impl Send for DmaBuffer {}
++
++impl DmaBuffer {
++    pub fn new(capacity: usize) -> Result<Self, String> {
++        let handle = NonNull::new(unsafe { rkmpp_buffer_new(capacity) }).ok_or_else(last_error)?;
++        Ok(Self { handle, capacity })
++    }
++
++    pub fn export(&self) -> Result<(OwnedFd, usize), String> {
++        let fd = unsafe { rkmpp_buffer_fd(self.handle.as_ptr()) };
++        if fd < 0 {
++            return Err(last_error());
++        }
++        Ok((unsafe { OwnedFd::from_raw_fd(fd) }, self.capacity))
++    }
++
++    pub fn with_write<R>(
++        &mut self,
++        write: impl FnOnce(&mut [u8]) -> Result<R, String>,
++    ) -> Result<R, String> {
++        struct SyncWrite(NonNull<c_void>, bool);
++        impl Drop for SyncWrite {
++            fn drop(&mut self) {
++                if !self.1 {
++                    unsafe { rkmpp_buffer_end_write(self.0.as_ptr()) };
++                }
++            }
++        }
++        let data = NonNull::new(unsafe { rkmpp_buffer_begin_write(self.handle.as_ptr()) })
++            .ok_or_else(last_error)?;
++        let mut guard = SyncWrite(self.handle, false);
++        let result = write(unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), self.capacity) });
++        let sync = unsafe { rkmpp_buffer_end_write(self.handle.as_ptr()) };
++        guard.1 = true;
++        if sync != 0 {
++            return Err(last_error());
++        }
++        result
++    }
++}
++
++impl Drop for DmaBuffer {
++    fn drop(&mut self) {
++        unsafe { rkmpp_buffer_free(self.handle.as_ptr()) };
++    }
++}
++
++pub struct JpegWorker(NonNull<c_void>);
++
++impl JpegWorker {
++    pub fn new() -> Result<Self, String> {
++        NonNull::new(unsafe { rkmpp_jpeg_worker_new(1920, 1080) })
++            .map(Self)
++            .ok_or_else(last_error)
++    }
++
++    pub fn decode(&mut self, jpeg: &[u8], dst: &mut DmaBuffer) -> Result<(), String> {
++        dst.with_write(|out| {
++            let ret = unsafe {
++                rkmpp_jpeg_worker_decode(
++                    self.0.as_ptr(),
++                    jpeg.as_ptr(),
++                    jpeg.len(),
++                    out.as_mut_ptr(),
++                    out.len(),
++                    1920,
++                    1088,
++                )
++            };
++            if ret == 0 {
++                Ok(())
++            } else {
++                Err(last_error())
++            }
++        })
++    }
++}
++
++impl Drop for JpegWorker {
++    fn drop(&mut self) {
++        unsafe { rkmpp_jpeg_worker_free(self.0.as_ptr()) };
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -189,5 +301,6 @@ mod tests {
+         assert_eq!(DmaFormat::Yuyv as c_int, 2);
+         assert_eq!(DmaFormat::Rgb24 as c_int, 3);
+         assert_eq!(DmaFormat::Mjpeg as c_int, 4);
++        assert_eq!(DmaFormat::Uyvy as c_int, 5);
+     }
+ }
+diff --git a/src/config/schema/common.rs b/src/config/schema/common.rs
+index 662cb9de8dad8d3c07eccbf708638152be942110..9214a4431b8b7cfc33f54cfbef62fa80c8fcb33d 100644
+--- a/src/config/schema/common.rs
++++ b/src/config/schema/common.rs
+@@ -16,9 +16,9 @@ pub enum BitratePreset {
+ impl BitratePreset {
+     pub fn bitrate_kbps(&self) -> u32 {
+         match self {
+-            Self::Speed => 1000,
+-            Self::Balanced => 4000,
+-            Self::Quality => 8000,
++            Self::Speed => 4000,
++            Self::Balanced => 8000,
++            Self::Quality => 17000,
+             Self::Custom(kbps) => *kbps,
+         }
+     }
+@@ -27,7 +27,7 @@ impl BitratePreset {
+         match self {
+             Self::Speed => (fps / 2).max(15),
+             Self::Balanced => fps,
+-            Self::Quality => fps * 2,
++            Self::Quality => fps,
+             Self::Custom(_) => fps,
+         }
+     }
+@@ -43,20 +43,30 @@ impl BitratePreset {
+ 
+     pub fn from_kbps(kbps: u32) -> Self {
+         match kbps {
+-            0..=1500 => Self::Speed,
+-            1501..=6000 => Self::Balanced,
+-            6001..=10000 => Self::Quality,
++            0..=6000 => Self::Speed,
++            6001..=12000 => Self::Balanced,
++            12001..=17000 => Self::Quality,
+             _ => Self::Custom(kbps),
+         }
+     }
+ }
+ 
++pub fn validate_stream_bitrate(preset: BitratePreset) -> crate::error::Result<()> {
++    let kbps = preset.bitrate_kbps();
++    if kbps == 0 || (super::rk3288_video_pipeline_supported() && kbps > 18_823) {
++        return Err(crate::error::AppError::BadRequest(
++            "Bitrate must leave room for the encoder rate-control upper bound".into(),
++        ));
++    }
++    Ok(())
++}
++
+ impl std::fmt::Display for BitratePreset {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
+-            Self::Speed => write!(f, "Speed (1 Mbps)"),
+-            Self::Balanced => write!(f, "Balanced (4 Mbps)"),
+-            Self::Quality => write!(f, "Quality (8 Mbps)"),
++            Self::Speed => write!(f, "Speed (4 Mbps)"),
++            Self::Balanced => write!(f, "Balanced (8 Mbps)"),
++            Self::Quality => write!(f, "Quality (17 Mbps)"),
+             Self::Custom(kbps) => write!(f, "Custom ({} kbps)", kbps),
+         }
+     }
+diff --git a/src/config/schema/stream.rs b/src/config/schema/stream.rs
+index f1acb752f3a5bfe908bcc8f2ca979f4bcf451a53..f2ba7721b12dd5181d3946005442005b5859fbff 100644
+--- a/src/config/schema/stream.rs
++++ b/src/config/schema/stream.rs
+@@ -3,6 +3,30 @@ use typeshare::typeshare;
+ 
+ use super::BitratePreset;
+ 
++#[typeshare]
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum VideoPipelineMode {
++    Hybrid,
++    #[default]
++    Hardware,
++    Raw,
++}
++
++pub fn rk3288_video_pipeline_supported() -> bool {
++    #[cfg(all(target_os = "linux", feature = "rkmpp"))]
++    {
++        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *SUPPORTED.get_or_init(|| {
++            std::fs::read("/proc/device-tree/compatible").is_ok_and(|data| {
++                data.split(|&byte| byte == 0).any(|entry| entry == b"rockchip,rk3288")
++            })
++        })
++    }
++    #[cfg(not(all(target_os = "linux", feature = "rkmpp")))]
++    false
++}
++
+ #[typeshare]
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+ #[serde(rename_all = "lowercase")]
+@@ -128,6 +152,7 @@ pub struct StreamConfig {
+     pub mode: StreamMode,
+     pub encoder: EncoderType,
+     pub bitrate_preset: BitratePreset,
++    pub video_pipeline: VideoPipelineMode,
+     pub stun_server: Option<String>,
+     pub turn_server: Option<String>,
+     pub turn_username: Option<String>,
+@@ -146,6 +171,7 @@ impl Default for StreamConfig {
+             mode: StreamMode::Mjpeg,
+             encoder: EncoderType::Auto,
+             bitrate_preset: BitratePreset::Balanced,
++            video_pipeline: VideoPipelineMode::Hardware,
+             stun_server: None,
+             turn_server: None,
+             turn_username: None,
+diff --git a/src/runtime/builder.rs b/src/runtime/builder.rs
+index fba2dcd5ee13b81457dc8d03f25ac49b8c775134..9a56e82d812427bce53163fd09eb2bf933935235 100644
+--- a/src/runtime/builder.rs
++++ b/src/runtime/builder.rs
+@@ -331,6 +331,8 @@ fn build_webrtc(
+         input_format,
+         fps: config.video.fps,
+         bitrate_preset: config.stream.bitrate_preset,
++        video_pipeline: crate::config::rk3288_video_pipeline_supported()
++            .then_some(config.stream.video_pipeline),
+         encoder_backend: crate::stream_encoder::encoder_type_to_backend(
+             config.stream.encoder.clone(),
+         ),
+diff --git a/src/runtime/config_apply.rs b/src/runtime/config_apply.rs
+index e110bf3f1de0b5e804cad15514d41897743d71d6..0708d447ffc1a2c2afd4c0cd380049caedcce765 100644
+--- a/src/runtime/config_apply.rs
++++ b/src/runtime/config_apply.rs
+@@ -94,6 +94,12 @@ pub(crate) async fn apply_stream_config(
+             .await?;
+     }
+ 
++    if crate::config::rk3288_video_pipeline_supported()
++        && (options.force || old_config.video_pipeline != new_config.video_pipeline)
++    {
++        state.webrtc.set_video_pipeline(new_config.video_pipeline).await?;
++    }
++
+     let ice_changed = old_config.stun_server != new_config.stun_server
+         || old_config.turn_server != new_config.turn_server
+         || old_config.turn_username != new_config.turn_username
+diff --git a/src/rustdesk/connection.rs b/src/rustdesk/connection.rs
+index 255a636268792dd5dab53291a438c23b897b2501..45961da7385166ceeae36fa61b144248b240fada 100644
+--- a/src/rustdesk/connection.rs
++++ b/src/rustdesk/connection.rs
+@@ -786,7 +786,7 @@ impl Connection {
+             let preset = match image_quality {
+                 2 => Some(BitratePreset::Speed),    // Low -> Speed (1 Mbps)
+                 3 => Some(BitratePreset::Balanced), // Balanced -> Balanced (4 Mbps)
+-                4 => Some(BitratePreset::Quality),  // Best -> Quality (8 Mbps)
++                4 => Some(BitratePreset::Quality),  // Best -> Quality (17 Mbps)
+                 _ => None,
+             };
+ 
+diff --git a/src/video/capture/dmabuf_layout.rs b/src/video/capture/dmabuf_layout.rs
+index 2a2cacebc2197476d98dbaee2889fefc4c13e4dc..cdab7656f2b7f5bdcaded533c1c3b413112795c8 100644
+--- a/src/video/capture/dmabuf_layout.rs
++++ b/src/video/capture/dmabuf_layout.rs
+@@ -38,11 +38,17 @@ impl DmaCaptureLayout<'_> {
+             match &self.fourcc {
+                 // Compressed frames have variable bytesused and no byte stride.
+                 b"MJPG" => return Some(4),
+-                b"YUYV" if self.stride % 16 == 0 => self.width.checked_mul(2)?,
++                b"YUYV" | b"UYVY" if self.stride % 16 == 0 => self.width.checked_mul(2)?,
+                 b"NV12" if self.stride % 16 == 0 => self.width,
+                 b"RGB3" if self.stride % 16 == 0 => self.width.checked_mul(3)?,
+                 _ => return None,
+             }
++        } else if self.single_planar && self.stride % 16 == 0 && self.bus_info.starts_with("platform:") {
++            match &self.fourcc {
++                b"NV12" => self.width,
++                b"YUYV" | b"UYVY" => self.width.checked_mul(2)?,
++                _ => return None,
++            }
+         } else {
+             return None;
+         };
+@@ -110,7 +116,7 @@ mod tests {
+         layout.driver = "rkcif";
+         assert_eq!(layout.minimum_bytes(), None);
+         layout = usb();
+-        layout.bus_info = "platform:hdmi";
++        layout.bus_info = "pci:00:02.0";
+         assert_eq!(layout.minimum_bytes(), None);
+         layout = usb();
+         layout.single_planar = false;
+@@ -123,7 +129,7 @@ mod tests {
+     #[test]
+     fn unverified_usb_formats_stay_on_copy_path() {
+         for fourcc in [
+-            *b"H264", *b"NV21", *b"NV16", *b"NV24", *b"BGR3", *b"YU12", *b"UYVY", *b"YVYU",
++            *b"H264", *b"NV21", *b"NV16", *b"NV24", *b"BGR3", *b"YU12", *b"YVYU",
+             *b"BAD!",
+         ] {
+             let mut layout = usb();
+@@ -132,6 +138,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn platform_dma_supports_linear_raw_input() {
++        let mut layout = usb();
++        layout.driver = "rkcif";
++        layout.bus_info = "platform:rkcif";
++        layout.configurable_usb = false;
++        layout.fourcc = *b"UYVY";
++        assert_eq!(layout.minimum_bytes(), Some(4_147_200));
++        layout.fourcc = *b"NV12";
++        layout.stride = 1920;
++        assert_eq!(layout.minimum_bytes(), Some(3_110_400));
++        layout.single_planar = false;
++        assert_eq!(layout.minimum_bytes(), None);
++    }
++
+     #[test]
+     fn usb_nv12_rgb_and_mjpeg_layouts() {
+         let mut layout = usb();
+diff --git a/src/video/capture/linux.rs b/src/video/capture/linux.rs
+index 127ba7956925095da2a484036cc1e4d9ba2dd2db..df922581a1f05028f086aa115fb0d62e7b6a1cc8 100644
+--- a/src/video/capture/linux.rs
++++ b/src/video/capture/linux.rs
+@@ -34,6 +34,9 @@ use crate::video::signal::SignalStatus;
+ #[cfg(any(test, feature = "rkmpp"))]
+ #[path = "dmabuf_layout.rs"]
+ mod dmabuf_layout;
++#[cfg(feature = "rkmpp")]
++#[path = "rkisp_dmabuf.rs"]
++mod rkisp_dmabuf;
+ 
+ /// Metadata for a captured frame.
+ #[derive(Debug, Clone, Copy)]
+@@ -81,6 +84,8 @@ pub struct CaptureStream {
+     native_hdmirx_next_state_check: Option<Instant>,
+     #[cfg(feature = "rkmpp")]
+     dma_layout_bytes: Option<usize>,
++    #[cfg(feature = "rkmpp")]
++    csi_dma: Option<rkisp_dmabuf::Pool>,
+ }
+ 
+ fn open_capture_device(path: &Path) -> io::Result<File> {
+@@ -286,52 +291,95 @@ impl CaptureStream {
+                 None => actual_resolution.width,
+             });
+ 
++        let mut negotiated_fps = dv_mode.as_ref().and_then(|mode| mode.fps);
+         if fps > 0 {
+             match set_fps(&fd, queue, fps) {
+-                Ok(()) => {}
++                Ok(actual) => {
++                    if negotiated_fps.is_none() {
++                        negotiated_fps = actual;
++                    }
++                }
+                 Err(ioctl::GParmError::IoctlError(err))
+                     if matches!(err, Errno::ENOTTY | Errno::ENOSYS | Errno::EOPNOTSUPP) => {}
+                 Err(e) => warn!("Failed to set hardware FPS: {}", e),
+             }
+         }
+ 
+-        let req: v4l2_requestbuffers = ioctl::reqbufs(
+-            &fd,
+-            queue,
+-            MemoryType::Mmap,
+-            buffer_count,
+-            MemoryConsistency::empty(),
+-        )
+-        .map_err(|e| AppError::VideoError(format!("Failed to request buffers: {}", e)))?;
+-        let allocated = req.count as usize;
+-        if allocated == 0 {
+-            return Err(AppError::VideoError(
+-                "Driver returned zero capture buffers".to_string(),
+-            ));
+-        }
+-
+-        let mut mappings = Vec::with_capacity(allocated);
+-        for index in 0..allocated as u32 {
+-            let query: QueryBuffer = ioctl::querybuf(&fd, queue, index as usize).map_err(|e| {
+-                AppError::VideoError(format!("Failed to query buffer {}: {}", index, e))
+-            })?;
+-
+-            if query.planes.is_empty() {
+-                return Err(AppError::VideoError(format!(
+-                    "Driver returned zero planes for buffer {}",
+-                    index
+-                )));
++        // Only this packed, progressive CSI path was verified with VEPU1
++        // reading from a 1088-row allocation. Other sources keep MMAP.
++        #[cfg(feature = "rkmpp")]
++        let (csi_dma, imported_mappings) = if std::env::var("ONE_KVM_RKISP_DMABUF").as_deref() == Ok("1")
++            && std::env::var("ONE_KVM_RKMPP_DMABUF").as_deref() != Ok("0")
++            && caps.driver == "rkisp1_v0"
++            && caps.card == "rkisp1_selfpath"
++            && caps.bus_info == "platform:ff910000.rkisp1"
++            && bridge.kind == Some(CsiBridgeKind::Tc358743)
++            && subdev_dv_mode.as_ref().and_then(|mode| dv_timings_signature(&mode.raw))
++                .is_some_and(|timing| !timing.interlaced)
++            && queue == QueueType::VideoCaptureMplane
++            && actual_format == PixelFormat::Yuyv
++            && actual_resolution.width == 1920
++            && actual_resolution.height == 1080
++            && stride == 3840
++        {
++            match rkisp_dmabuf::Pool::start(&fd, queue, buffer_count) {
++                Ok((pool, mappings)) => {
++                    info!("RKISP capture using a shared padded YUYV DMA-BUF pool");
++                    (Some(pool), Some(mappings))
++                }
++                Err(error) => {
++                    warn!("RKISP DMA-BUF unavailable; using MMAP: {error}");
++                    (None, None)
++                }
++            }
++        } else {
++            (None, None)
++        };
++        #[cfg(not(feature = "rkmpp"))]
++        let imported_mappings = None;
++        let already_streaming = imported_mappings.is_some();
++        let mappings = if let Some(mappings) = imported_mappings {
++            mappings
++        } else {
++            let req: v4l2_requestbuffers = ioctl::reqbufs(
++                &fd,
++                queue,
++                MemoryType::Mmap,
++                buffer_count,
++                MemoryConsistency::empty(),
++            )
++            .map_err(|e| AppError::VideoError(format!("Failed to request buffers: {}", e)))?;
++            let allocated = req.count as usize;
++            if allocated == 0 {
++                return Err(AppError::VideoError(
++                    "Driver returned zero capture buffers".to_string(),
++                ));
+             }
+ 
+-            let mut plane_maps = Vec::with_capacity(query.planes.len());
+-            for plane in &query.planes {
+-                let mapping = ioctl::mmap(&fd, plane.mem_offset, plane.length).map_err(|e| {
+-                    AppError::VideoError(format!("Failed to mmap buffer {}: {}", index, e))
++            let mut mappings = Vec::with_capacity(allocated);
++            for index in 0..allocated as u32 {
++                let query: QueryBuffer = ioctl::querybuf(&fd, queue, index as usize).map_err(|e| {
++                    AppError::VideoError(format!("Failed to query buffer {}: {}", index, e))
+                 })?;
+-                plane_maps.push(mapping);
++
++                if query.planes.is_empty() {
++                    return Err(AppError::VideoError(format!(
++                        "Driver returned zero planes for buffer {}",
++                        index
++                    )));
++                }
++
++                let mut plane_maps = Vec::with_capacity(query.planes.len());
++                for plane in &query.planes {
++                    let mapping = ioctl::mmap(&fd, plane.mem_offset, plane.length).map_err(|e| {
++                        AppError::VideoError(format!("Failed to mmap buffer {}: {}", index, e))
++                    })?;
++                    plane_maps.push(mapping);
++                }
++                mappings.push(plane_maps);
+             }
+-            mappings.push(plane_maps);
+-        }
++            mappings
++        };
+ 
+         #[cfg(feature = "rkmpp")]
+         let dma_layout_bytes = PixelFormat::from_v4l2r(actual_fmt.pixelformat).and_then(|format| {
+@@ -356,7 +404,7 @@ impl CaptureStream {
+             queue,
+             resolution: actual_resolution,
+             format: actual_format,
+-            source_fps: dv_mode.as_ref().and_then(|mode| mode.fps),
++            source_fps: negotiated_fps,
+             stride,
+             timeout,
+             mappings,
+@@ -366,11 +414,15 @@ impl CaptureStream {
+             native_hdmirx_next_state_check,
+             #[cfg(feature = "rkmpp")]
+             dma_layout_bytes,
++            #[cfg(feature = "rkmpp")]
++            csi_dma,
+         };
+ 
+-        stream.queue_all_buffers()?;
+-        ioctl::streamon(&stream.fd, stream.queue)
+-            .map_err(|e| AppError::VideoError(format!("Failed to start capture stream: {}", e)))?;
++        if !already_streaming {
++            stream.queue_all_buffers()?;
++            ioctl::streamon(&stream.fd, stream.queue)
++                .map_err(|e| AppError::VideoError(format!("Failed to start capture stream: {}", e)))?;
++        }
+ 
+         // When the subdev path was used, SOURCE_CHANGE was already
+         // subscribed *there* (the rkcif video node returns ENOTTY).
+@@ -455,6 +507,22 @@ impl CaptureStream {
+         }
+     }
+ 
++    fn capture_memory(&self) -> MemoryType {
++        #[cfg(feature = "rkmpp")]
++        if self.csi_dma.is_some() {
++            return MemoryType::DmaBuf;
++        }
++        MemoryType::Mmap
++    }
++
++    #[cfg(feature = "rkmpp")]
++    pub(crate) fn dma_vertical_stride(&self) -> u32 {
++        if self.csi_dma.is_some() {
++            return rkisp_dmabuf::VERTICAL_STRIDE;
++        }
++        self.resolution.height
++    }
++
+     fn dequeue_buffer(&mut self) -> std::result::Result<V4l2Buffer, CaptureReadError> {
+         self.wait_ready()?;
+ 
+@@ -477,7 +545,7 @@ impl CaptureStream {
+         }
+ 
+         let dqbuf: V4l2Buffer =
+-            ioctl::dqbuf(&self.fd, self.queue, MemoryType::Mmap).map_err(|error| {
++            ioctl::dqbuf(&self.fd, self.queue, self.capture_memory()).map_err(|error| {
+                 let message = error.to_string();
+                 let error = if error.into_errno() == Errno::EAGAIN as i32 {
+                     io::Error::from(io::ErrorKind::WouldBlock)
+@@ -493,7 +561,7 @@ impl CaptureStream {
+     /// Actual EXPBUF/import support is probed separately; failure retains copy.
+     #[cfg(feature = "rkmpp")]
+     pub(crate) fn supports_rkmpp_dmabuf(&self) -> bool {
+-        self.dma_layout_bytes.is_some_and(|minimum| {
++        self.csi_dma.is_some() || self.dma_layout_bytes.is_some_and(|minimum| {
+             (2..=16).contains(&self.mappings.len())
+                 && self
+                     .mappings
+@@ -504,6 +572,9 @@ impl CaptureStream {
+ 
+     #[cfg(feature = "rkmpp")]
+     pub(crate) fn export_dmabufs(&self) -> io::Result<Vec<(OwnedFd, usize)>> {
++        if let Some(pool) = &self.csi_dma {
++            return pool.export();
++        }
+         if !self.supports_rkmpp_dmabuf() {
+             return Err(io::Error::new(
+                 io::ErrorKind::Unsupported,
+@@ -551,8 +622,11 @@ impl CaptureStream {
+             lease.finish()?;
+             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+         }
+-        if !native_hdmi
+-            && buffer.as_v4l2_buffer().field != v4l2r::bindings::v4l2_field_V4L2_FIELD_NONE
++        let field = buffer.as_v4l2_buffer().field;
++        let rkisp_progressive = self.csi_dma.is_some()
++            && field == v4l2r::bindings::v4l2_field_V4L2_FIELD_ANY;
++        if !native_hdmi && !rkisp_progressive
++            && field != v4l2r::bindings::v4l2_field_V4L2_FIELD_NONE
+         {
+             return Err(io::Error::new(
+                 io::ErrorKind::InvalidData,
+@@ -588,7 +662,7 @@ impl CaptureStream {
+         // cache DMA attachments without usable per-frame CPU-access sync hooks.
+         // A fresh export object forces a fresh device mapping of this completed
+         // frame. Reuse the actual capture allocation, not a stale attachment.
+-        let fresh_fd = if !native_hdmi {
++        let fresh_fd = if !native_hdmi && self.csi_dma.is_none() {
+             Some(
+                 ioctl::expbuf(
+                     &self.fd,
+@@ -607,7 +681,9 @@ impl CaptureStream {
+         } else {
+             None
+         };
+-        let output = consume(index, bytes_used, fresh_fd);
++        // The packed CSI frame has extra contiguous padding after its payload.
++        let encoder_bytes = if self.csi_dma.is_some() { mapped_size } else { bytes_used };
++        let output = consume(index, encoder_bytes, fresh_fd);
+         lease.finish()?;
+         Ok((
+             CaptureMeta {
+@@ -618,6 +694,44 @@ impl CaptureStream {
+         ))
+     }
+ 
++    /// Borrow a linear capture plane until the synchronous staging copy ends.
++    #[cfg(feature = "rkmpp")]
++    pub(crate) fn with_next_raw<T>(
++        &mut self,
++        consume: impl FnOnce(&[u8]) -> T,
++    ) -> std::result::Result<T, CaptureReadError> {
++        let buffer = self.dequeue_buffer()?;
++        let index = buffer.as_v4l2_buffer().index as usize;
++        let mappings = self.mappings.get(index).ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidData, "Invalid capture buffer index")
++        })?;
++        let lease = BufferReturn(Some(|| {
++            self.queue_buffer(index as u32)
++                .map_err(|error| io::Error::other(error.to_string()))
++        }));
++        if buffer.as_v4l2_buffer().flags & v4l2r::bindings::V4L2_BUF_FLAG_ERROR != 0 {
++            lease.finish()?;
++            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
++        }
++        let mut planes = buffer.planes_iter();
++        let plane = planes
++            .next()
++            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing raw plane"))?;
++        if mappings.len() != 1 || planes.next().is_some() {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected one linear raw plane").into());
++        }
++        let start = plane.data_offset.copied().unwrap_or(0) as usize;
++        let end = *plane.bytesused as usize;
++        let payload = mappings[0].get(start..end).ok_or_else(|| {
++            io::Error::new(io::ErrorKind::InvalidData, "Invalid raw capture payload range")
++        })?;
++        let cpu_read = self.csi_dma.as_ref().map(|pool| pool.read(index)).transpose()?;
++        let result = consume(payload);
++        drop(cpu_read);
++        lease.finish()?;
++        Ok(result)
++    }
++
+     pub fn next_into(
+         &mut self,
+         dst: &mut Vec<u8>,
+@@ -639,6 +753,14 @@ impl CaptureStream {
+             total += end.saturating_sub(start);
+         }
+ 
++        #[cfg(feature = "rkmpp")]
++        let cpu_read = match self.csi_dma.as_ref().map(|pool| pool.read(index)).transpose() {
++            Ok(guard) => guard,
++            Err(error) => {
++                self.queue_buffer(index as u32).map_err(io::Error::other)?;
++                return Err(error.into());
++            }
++        };
+         dst.clear();
+         dst.reserve(total);
+         for (plane_idx, plane) in dqbuf.planes_iter().enumerate() {
+@@ -651,6 +773,8 @@ impl CaptureStream {
+             append_capture_plane(dst, mapping, data_offset, bytes_used);
+         }
+ 
++        #[cfg(feature = "rkmpp")]
++        drop(cpu_read);
+         self.queue_buffer(index as u32)
+             .map_err(|e| io::Error::other(e.to_string()))?;
+ 
+@@ -826,6 +950,11 @@ impl CaptureStream {
+     }
+ 
+     fn queue_buffer(&self, index: u32) -> Result<()> {
++        #[cfg(feature = "rkmpp")]
++        if let Some(pool) = &self.csi_dma {
++            return pool.queue(&self.fd, self.queue, index)
++                .map_err(|error| AppError::VideoError(error.to_string()));
++        }
+         let handle = MmapHandle;
+         let planes = self.mappings[index as usize]
+             .iter()
+@@ -924,7 +1053,7 @@ impl Drop for CaptureStream {
+         if let Err(e) = ioctl::reqbufs::<v4l2_requestbuffers>(
+             &self.fd,
+             self.queue,
+-            MemoryType::Mmap,
++            self.capture_memory(),
+             0,
+             MemoryConsistency::empty(),
+         ) {
+@@ -1132,7 +1261,7 @@ fn dv_timings_fps_from_scalars(
+     Some(pixelclock as f64 / denom as f64)
+ }
+ 
+-fn set_fps(fd: &File, queue: QueueType, fps: u32) -> std::result::Result<(), ioctl::GParmError> {
++fn set_fps(fd: &File, queue: QueueType, fps: u32) -> std::result::Result<Option<f64>, ioctl::GParmError> {
+     let mut params = unsafe { std::mem::zeroed::<v4l2_streamparm>() };
+     params.type_ = queue as u32;
+     params.parm = v4l2_streamparm__bindgen_ty_1 {
+@@ -1145,8 +1274,10 @@ fn set_fps(fd: &File, queue: QueueType, fps: u32) -> std::result::Result<(), ioc
+         },
+     };
+ 
+-    let _actual: v4l2_streamparm = ioctl::s_parm(fd, params)?;
+-    Ok(())
++    let actual: v4l2_streamparm = ioctl::s_parm(fd, params)?;
++    let rate = unsafe { actual.parm.capture.timeperframe };
++    Ok((rate.numerator > 0 && rate.denominator > 0)
++        .then(|| f64::from(rate.denominator) / f64::from(rate.numerator)))
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/video/capture/rkisp_dmabuf.rs b/src/video/capture/rkisp_dmabuf.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..63de31433bc8c8e33c685b03ec2a165ba2fa1a1f
+--- /dev/null
++++ b/src/video/capture/rkisp_dmabuf.rs
+@@ -0,0 +1,130 @@
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::FromRawFd;
++
++use tracing::warn;
++use v4l2r::bindings::v4l2_requestbuffers;
++use v4l2r::ioctl::{self, MemoryConsistency, PlaneMapping, QBufPlane, QBuffer};
++use v4l2r::memory::{DmaBufHandle, MemoryType};
++use v4l2r::QueueType;
++
++pub(super) const VERTICAL_STRIDE: u32 = 1088;
++const PITCH: u32 = 3840;
++const CAPACITY: u32 = PITCH * VERTICAL_STRIDE;
++const DMA_BUF_SYNC_READ: u64 = 1;
++const DMA_BUF_SYNC_END: u64 = 4;
++
++#[repr(C)]
++struct HeapAllocation {
++    len: u64,
++    fd: u32,
++    fd_flags: u32,
++    heap_flags: u64,
++}
++
++nix::ioctl_readwrite!(heap_allocate, b'H', 0, HeapAllocation);
++nix::ioctl_write_ptr!(dma_buf_sync, b'b', 0, u64);
++
++pub(super) struct Pool {
++    handles: Vec<DmaBufHandle<File>>,
++}
++
++impl Pool {
++    pub(super) fn start(
++        video: &File,
++        queue: QueueType,
++        count: u32,
++    ) -> io::Result<(Self, Vec<Vec<PlaneMapping>>)> {
++        let count = count.clamp(2, 6);
++        let heap = OpenOptions::new().read(true).write(true).open("/dev/dma_heap/reserved")?;
++        let mut handles = Vec::with_capacity(count as usize);
++        let mut mappings = Vec::with_capacity(count as usize);
++        for _ in 0..count {
++            let mut allocation = HeapAllocation {
++                len: u64::from(CAPACITY),
++                fd: 0,
++                fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
++                heap_flags: 0,
++            };
++            use std::os::fd::AsRawFd;
++            // The kernel returns a newly owned DMA-BUF descriptor in allocation.fd.
++            unsafe { heap_allocate(heap.as_raw_fd(), &mut allocation)? };
++            let file = unsafe { File::from_raw_fd(allocation.fd as i32) };
++            let mapping = ioctl::mmap(&file, 0, CAPACITY).map_err(io::Error::other)?;
++            handles.push(DmaBufHandle(file));
++            mappings.push(vec![mapping]);
++        }
++
++        let req: v4l2_requestbuffers = ioctl::reqbufs(
++            video, queue, MemoryType::DmaBuf, count, MemoryConsistency::empty(),
++        ).map_err(io::Error::other)?;
++        let result = (|| {
++            if !(2..=count).contains(&req.count) {
++                return Err(io::Error::other("unexpected rkisp DMA-BUF buffer count"));
++            }
++            handles.truncate(req.count as usize);
++            mappings.truncate(req.count as usize);
++            let pool = Self { handles };
++            for index in 0..req.count {
++                pool.queue(video, queue, index)?;
++            }
++            ioctl::streamon(video, queue).map_err(io::Error::other)?;
++            Ok(pool)
++        })();
++        match result {
++            Ok(pool) => Ok((pool, mappings)),
++            Err(error) => {
++                drop(mappings);
++                ioctl::reqbufs::<v4l2_requestbuffers>(
++                    video, queue, MemoryType::DmaBuf, 0, MemoryConsistency::empty(),
++                ).map_err(io::Error::other)?;
++                Err(error)
++            }
++        }
++    }
++
++    pub(super) fn queue(&self, video: &File, queue: QueueType, index: u32) -> io::Result<()> {
++        let handle = self.handles.get(index as usize)
++            .ok_or_else(|| io::Error::other("invalid rkisp DMA-BUF index"))?;
++        let mut plane = QBufPlane::new_from_handle(handle, 0);
++        plane.0.length = CAPACITY;
++        let mut buffer = QBuffer::<DmaBufHandle<File>>::new(queue, index);
++        buffer.planes.push(plane);
++        ioctl::qbuf::<_, ()>(video, buffer).map_err(io::Error::other)
++    }
++
++    pub(super) fn export(&self) -> io::Result<Vec<(std::os::fd::OwnedFd, usize)>> {
++        self.handles.iter().map(|handle| {
++            Ok((handle.0.try_clone()?.into(), CAPACITY as usize))
++        }).collect()
++    }
++
++    pub(super) fn read(&self, index: usize) -> io::Result<CpuRead<'_>> {
++        let file = &self.handles.get(index)
++            .ok_or_else(|| io::Error::other("invalid rkisp DMA-BUF index"))?.0;
++        sync(file, DMA_BUF_SYNC_READ)?;
++        Ok(CpuRead(file))
++    }
++}
++
++pub(super) struct CpuRead<'a>(&'a File);
++
++impl Drop for CpuRead<'_> {
++    fn drop(&mut self) {
++        if let Err(error) = sync(self.0, DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END) {
++            warn!("Failed to end rkisp DMA-BUF CPU read: {error}");
++        }
++    }
++}
++
++fn sync(file: &File, flags: u64) -> io::Result<()> {
++    use std::os::fd::AsRawFd;
++    loop {
++        // DMA_BUF_IOCTL_SYNC accesses a u64 for this open DMA-BUF.
++        match unsafe { dma_buf_sync(file.as_raw_fd(), &flags) } {
++            Ok(_) => return Ok(()),
++            Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => continue,
++            Err(error) => return Err(error.into()),
++        }
++    }
++}
+diff --git a/src/video/device/linux.rs b/src/video/device/linux.rs
+index 8c2551cedf6f8c33eed39e9c74c81051fdbba1a8..b52658a5b64b00df200120a724b9a47f68d4db45 100644
+--- a/src/video/device/linux.rs
++++ b/src/video/device/linux.rs
+@@ -194,7 +194,19 @@ impl VideoDevice {
+     }
+ 
+     fn probe_live_input(&self, caps: &V4l2rCapability) -> LiveInputProbe {
+-        let control_mode = control_mode(&caps.driver, &caps.card);
++        let mut control_mode = control_mode(&caps.driver, &caps.card);
++        let rkisp_capture = caps.driver.starts_with("rkisp")
++            && matches!(caps.card.as_str(), "rkisp1_mainpath" | "rkisp1_selfpath");
++        let discovered = if control_mode == VideoControlMode::SourceFollowing || rkisp_capture {
++            csi_bridge::discover_subdev_for_video(&self.path)
++        } else {
++            None
++        };
++        if rkisp_capture
++            && matches!(discovered.as_ref(), Some((_, csi_bridge::CsiBridgeKind::Tc358743)))
++        {
++            control_mode = VideoControlMode::SourceFollowing;
++        }
+         if control_mode == VideoControlMode::Configurable {
+             let input_status = self
+                 .get_format()
+@@ -223,7 +235,7 @@ impl VideoDevice {
+             };
+         }
+ 
+-        let (subdev_path, bridge_kind) = match csi_bridge::discover_subdev_for_video(&self.path) {
++        let (subdev_path, bridge_kind) = match discovered {
+             Some((path, kind)) => (Some(path), Some(format!("{:?}", kind).to_lowercase())),
+             None if is_rk_hdmirx_driver(&caps.driver, &caps.card) => {
+                 (None, Some("rkhdmirx".to_string()))
+@@ -306,7 +318,7 @@ impl VideoDevice {
+         let has_signal = live.has_signal;
+ 
+         let native_hdmirx = is_rk_hdmirx_driver(&caps.driver, &caps.card);
+-        let mut formats = if native_hdmirx || is_rkcif_driver(&caps.driver) {
++        let mut formats = if live.control_mode == VideoControlMode::SourceFollowing {
+             // CSI/HDMI bridge drivers (rk_hdmirx, rkcif) expose multiple pixel
+             // formats via ENUM_FMT (e.g. rk_hdmirx: BGR3/NV24/NV16/NV12) but
+             // `ENUM_FRAMESIZES` is fiction for these drivers (rkcif reports a
+diff --git a/src/video/pipeline/dmabuf.rs b/src/video/pipeline/dmabuf.rs
+index 359dfe91b114e414755f894280b56aaf7746eacf..d05761cc9300a7b153ef81ee45148b33d4ca4298 100644
+--- a/src/video/pipeline/dmabuf.rs
++++ b/src/video/pipeline/dmabuf.rs
+@@ -3,7 +3,7 @@
+ use super::*;
+ use crate::video::capture::status::capture_recovery_status;
+ use crate::video::codec::registry::EncoderRegistry;
+-use hwcodec::rkmpp_dmabuf::{DmaEncoder, DmaEncoderConfig, DmaFormat};
++use hwcodec::rkmpp_dmabuf::{DmaBuffer, DmaEncoder, DmaEncoderConfig, DmaFormat};
+ 
+ pub(super) fn eligible(config: &SharedVideoPipelineConfig) -> bool {
+     if std::env::var("ONE_KVM_RKMPP_DMABUF").as_deref() == Ok("0") {
+@@ -33,18 +33,42 @@ pub(super) fn prepare(
+     stream: &CaptureStream,
+     config: &SharedVideoPipelineConfig,
+ ) -> Result<DmaEncoder> {
++    if std::env::var("ONE_KVM_RKMPP_DMABUF").as_deref() == Ok("0") {
++        return Err(AppError::VideoError("Capture DMA import is disabled".into()));
++    }
+     let buffers = stream
+         .export_dmabufs()
+         .map_err(|e| AppError::VideoError(e.to_string()))?;
++    if config.video_pipeline.is_some() && stream.format() != PixelFormat::Mjpeg {
++        // VEPU1 can read past the last visible row. UVC's 1080p packed
++        // allocations on this board end at the payload, causing IOMMU faults
++        // even though the import and packet return both appear successful.
++        // Keep the source's linear strides; require mapped read-ahead space.
++        let pitch = stream.stride() as usize;
++        let padded_height = (config.resolution.height as usize + 15) & !15;
++        let luma_bytes = pitch * padded_height;
++        let minimum = if stream.format() == PixelFormat::Nv12 {
++            luma_bytes * 3 / 2
++        } else {
++            luma_bytes
++        };
++        if buffers.iter().any(|(_, length)| *length < minimum) {
++            return Err(AppError::VideoError(format!(
++                "Raw V4L2 DMA buffers need at least {minimum} bytes of mapped VEPU1 input"
++            )));
++        }
++    }
+     DmaEncoder::new(
+         DmaEncoderConfig {
+             width: config.resolution.width,
+             height: config.resolution.height,
+             stride: stream.stride(),
++            vertical_stride: stream.dma_vertical_stride(),
+             format: match stream.format() {
+                 PixelFormat::Nv12 => DmaFormat::Nv12,
+                 PixelFormat::Bgr24 => DmaFormat::Bgr24,
+                 PixelFormat::Yuyv => DmaFormat::Yuyv,
++                PixelFormat::Uyvy => DmaFormat::Uyvy,
+                 PixelFormat::Rgb24 => DmaFormat::Rgb24,
+                 PixelFormat::Mjpeg => DmaFormat::Mjpeg,
+                 _ => return Err(AppError::VideoError("Unsupported DMA format".into())),
+@@ -61,6 +85,7 @@ pub(super) fn prepare(
+ 
+ enum CaptureEncoder {
+     Dma(DmaEncoder),
++    OwnedRaw(OwnedRaw),
+     Copy(Box<EncoderThreadState>),
+ }
+ 
+@@ -74,12 +99,16 @@ struct ActiveCapture {
+ impl ActiveCapture {
+     fn fallback(&mut self, config: &SharedVideoPipelineConfig) -> Result<()> {
+         drop(self.encoder.take());
+-        self.encoder = Some(CaptureEncoder::Copy(Box::new(build_encoder_state(config)?)));
++        self.encoder = Some(if config.video_pipeline.is_some() {
++            CaptureEncoder::OwnedRaw(OwnedRaw::new(&self.stream, config)?)
++        } else {
++            CaptureEncoder::Copy(Box::new(build_encoder_state(config)?))
++        });
+         Ok(())
+     }
+ }
+ 
+-struct Completion(Arc<SharedVideoPipeline>);
++pub(super) struct Completion(pub(super) Arc<SharedVideoPipeline>);
+ impl Drop for Completion {
+     fn drop(&mut self) {
+         self.0.running_flag.store(false, Ordering::Release);
+@@ -99,6 +128,57 @@ pub(super) fn start(
+     device: std::path::PathBuf,
+     buffer_count: u32,
+     bridge: BridgeContext,
++) -> Result<()> {
++    start_active(
++        pipeline,
++        stream,
++        CaptureEncoder::Dma(encoder),
++        config,
++        device,
++        buffer_count,
++        bridge,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(super) fn start_raw(
++    pipeline: Arc<SharedVideoPipeline>,
++    stream: CaptureStream,
++    config: SharedVideoPipelineConfig,
++    device: std::path::PathBuf,
++    buffer_count: u32,
++    bridge: BridgeContext,
++) -> Result<()> {
++    let encoder = match prepare(&stream, &config) {
++        Ok(encoder) => CaptureEncoder::Dma(encoder),
++        Err(error) => {
++            info!(
++                "RK3288 raw DMA import unavailable: {}; using fixed MPP staging slot",
++                error
++            );
++            CaptureEncoder::OwnedRaw(OwnedRaw::new(&stream, &config)?)
++        }
++    };
++    start_active(
++        pipeline,
++        stream,
++        encoder,
++        config,
++        device,
++        buffer_count,
++        bridge,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn start_active(
++    pipeline: Arc<SharedVideoPipeline>,
++    stream: CaptureStream,
++    encoder: CaptureEncoder,
++    config: SharedVideoPipelineConfig,
++    device: std::path::PathBuf,
++    buffer_count: u32,
++    bridge: BridgeContext,
+ ) -> Result<()> {
+     let (tx, rx) = mpsc::unbounded_channel();
+     *pipeline.cmd_tx.write() = Some(tx);
+@@ -114,7 +194,7 @@ pub(super) fn start(
+         stream.stride()
+     );
+     let active = ActiveCapture {
+-        encoder: Some(CaptureEncoder::Dma(encoder)),
++        encoder: Some(encoder),
+         stream,
+     };
+     let result = std::thread::Builder::new()
+@@ -131,7 +211,7 @@ pub(super) fn start(
+             "Failed to start RKMPP DMA worker: {error}"
+         )));
+     }
+-    info!("RKMPP DMA capture path active: no CPU raw-frame copies (ONE_KVM_RKMPP_DMABUF=0 disables it)");
++    info!("RKMPP capture worker started");
+     Ok(())
+ }
+ 
+@@ -147,7 +227,12 @@ fn run(
+ ) -> Result<()> {
+     let policy = CaptureRecoveryPolicy::new(config.control_mode);
+     let mut active = Some(initial);
+-    let mut allow_dma = true;
++    let mut allow_dma = active
++        .as_ref()
++        .is_some_and(|capture| matches!(capture.encoder, Some(CaptureEncoder::Dma(_))));
++    let raw_mode = config.video_pipeline.is_some();
++    let mut frame_due = None::<Instant>;
++    let mut last_keyframe = None::<Instant>;
+     let mut failures = 0u32;
+     let mut idle_since: Option<Instant> = None;
+     let buffer_pool = Arc::new(FrameBufferPool::new(2)); // allocated only on fallback
+@@ -186,6 +271,12 @@ fn run(
+                             pipeline.keyframe_requested.store(true, Ordering::Release);
+                         }
+                     }
++                    CaptureEncoder::OwnedRaw(encoder) => {
++                        encoder
++                            .encoder
++                            .reconfigure(config.bitrate_kbps(), config.gop_size())
++                            .map_err(AppError::VideoError)?;
++                    }
+                     CaptureEncoder::Copy(encoder) => {
+                         pipeline.apply_cmd(encoder, PipelineCmd::SetBitrate { preset })?
+                     }
+@@ -214,6 +305,15 @@ fn run(
+                         break;
+                     }
+                     config.align_source_fps(stream.source_fps());
++                    if raw_mode {
++                        config.fps = stream
++                            .source_fps()
++                            .unwrap_or(f64::from(config.fps))
++                            .round()
++                            .clamp(1.0, 30.0) as u32;
++                        pipeline.raw_dma_status.store(0, Ordering::Release);
++                        frame_due = None;
++                    }
+                     // Update only timing: a concurrently queued bitrate command
+                     // must retain the user's latest preset in the shared config.
+                     pipeline.config.blocking_write().fps = config.fps;
+@@ -223,9 +323,15 @@ fn run(
+                             Err(error) => {
+                                 warn!("RKMPP DMA reopen failed, using copy encoder: {}", error);
+                                 allow_dma = false;
+-                                CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
++                                if raw_mode {
++                                    CaptureEncoder::OwnedRaw(OwnedRaw::new(&stream, &config)?)
++                                } else {
++                                    CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
++                                }
+                             }
+                         }
++                    } else if raw_mode {
++                        CaptureEncoder::OwnedRaw(OwnedRaw::new(&stream, &config)?)
+                     } else {
+                         CaptureEncoder::Copy(Box::new(build_encoder_state(&config)?))
+                     };
+@@ -272,13 +378,21 @@ fn run(
+             }
+             continue;
+         }
+-        let reservations = pipeline.reserve_outputs();
+-        let result = if reservations.as_ref().is_none_or(Vec::is_empty) {
++        let limit_raw_rate = raw_mode
++            && capture
++                .stream
++                .source_fps()
++                .is_none_or(|source| source > f64::from(config.fps) + 0.5);
++        let dma_encode = matches!(capture.encoder, Some(CaptureEncoder::Dma(_)));
++        let mut reservations = if dma_encode {
++            None
++        } else {
++            pipeline.reserve_outputs()
++        };
++        let result = if !dma_encode && reservations.as_ref().is_none_or(Vec::is_empty) {
+             match capture.encoder.as_mut().expect("active encoder") {
+-                CaptureEncoder::Dma(_) => capture
+-                    .stream
+-                    .with_next_dmabuf(|_, _, _| ())
+-                    .map(|_| Ok(Vec::new())),
++                CaptureEncoder::Dma(_) => unreachable!("DMA reserves after dequeue"),
++                CaptureEncoder::OwnedRaw(_) => capture.stream.with_next_raw(|_| Ok(Vec::new())),
+                 CaptureEncoder::Copy(_) => {
+                     let mut raw = buffer_pool.take(0);
+                     let result = capture.stream.next_into(&mut raw).map(|_| Ok(Vec::new()));
+@@ -289,50 +403,65 @@ fn run(
+         } else {
+             match capture.encoder.as_mut().expect("active encoder") {
+                 CaptureEncoder::Dma(encoder) => {
+-                    let pts = pipeline.pts_ms();
++                    let mut pts = 0;
+                     capture
+                         .stream
+                         .with_next_dmabuf(|index, bytes_used, fresh_fd| {
+-                            let keyframe =
+-                                pipeline.keyframe_requested.swap(false, Ordering::AcqRel);
+-                            // The callback holds the dequeue lease until native encode
+-                            // completes (or destroys MPP on error), before QBUF.
+-                            unsafe { encoder.encode(index, bytes_used, fresh_fd, pts, keyframe) }
++                            if limit_raw_rate
++                                && !admit_raw_frame(&mut frame_due, config.fps, Instant::now())
++                            {
++                                return Ok(None);
++                            }
++                            // A receiver may free its queue while V4L2 waits for the frame.
++                            // Check now, on the dequeued frame, before creating encoder references.
++                            reservations = pipeline.reserve_outputs();
++                            if reservations.as_ref().is_none_or(Vec::is_empty) {
++                                return Ok(None);
++                            }
++                            pts = pipeline.pts_ms();
++                            let force = pipeline.keyframe_requested.swap(false, Ordering::AcqRel)
++                                || (raw_mode
++                                    && last_keyframe.is_none_or(|last| {
++                                        last.elapsed() >= rk3288_keyframe_interval()
++                                    }));
++                            // The callback holds the V4L2 dequeue lease until MPP completes.
++                            let packet =
++                                unsafe { encoder.encode(index, bytes_used, fresh_fd, pts, force) }?;
++                            if raw_mode {
++                                pipeline.raw_dma_status.store(2, Ordering::Release);
++                            }
++                            Ok(Some(packet))
+                         })
+                         .map(|(_, packet)| {
+-                            packet
+-                                .map(|packet| {
+-                                    let data = Bytes::from(packet);
+-                                    let is_keyframe = match config.output_codec {
+-                                        VideoEncoderType::H264 => {
+-                                            h264_bitstream::is_keyframe(&data)
+-                                        }
+-                                        VideoEncoderType::H265 => {
+-                                            h265_bitstream::is_keyframe(&data)
+-                                        }
+-                                        _ => false,
+-                                    };
+-                                    let (data, is_keyframe) = pipeline
+-                                        .inspect_and_parameterize_packet(
+-                                            config.output_codec,
+-                                            data,
+-                                            is_keyframe,
+-                                        );
+-                                    vec![EncodedVideoFrame {
+-                                        data,
+-                                        pts_ms: pts,
+-                                        is_keyframe,
+-                                        sequence: pipeline.sequence.fetch_add(1, Ordering::Relaxed)
+-                                            + 1,
+-                                        duration: Duration::from_micros(
+-                                            1_000_000 / config.fps.max(1) as u64,
+-                                        ),
+-                                        codec: config.output_codec,
+-                                    }]
++                            packet.map_err(AppError::VideoError).map(|packet| {
++                                packet.map_or_else(Vec::new, |packet| {
++                                    let frame = dma_packet(&pipeline, &config, packet, pts);
++                                    if frame.is_keyframe {
++                                        last_keyframe = Some(Instant::now());
++                                    }
++                                    vec![frame]
+                                 })
+-                                .map_err(AppError::VideoError)
++                            })
+                         })
+                 }
++                CaptureEncoder::OwnedRaw(encoder) => capture.stream.with_next_raw(|input| {
++                    if limit_raw_rate
++                        && !admit_raw_frame(&mut frame_due, config.fps, Instant::now())
++                    {
++                        return Ok(Vec::new());
++                    }
++                    let force = pipeline.keyframe_requested.swap(false, Ordering::AcqRel)
++                        || last_keyframe
++                            .is_none_or(|last| last.elapsed() >= rk3288_keyframe_interval());
++                    let pts = pipeline.pts_ms();
++                    let packet = encoder.encode(input, pts, force)?;
++                    let frame = dma_packet(&pipeline, &config, packet, pts);
++                    if frame.is_keyframe {
++                        last_keyframe = Some(Instant::now());
++                    }
++                    pipeline.raw_dma_status.store(1, Ordering::Release);
++                    Ok(vec![frame])
++                }),
+                 CaptureEncoder::Copy(encoder) => {
+                     let mut raw = buffer_pool.take(0);
+                     capture.stream.next_into(&mut raw).map(|meta| {
+@@ -366,9 +495,12 @@ fn run(
+             Ok(Err(error)) => {
+                 if matches!(capture.encoder, Some(CaptureEncoder::Dma(_))) {
+                     warn!("RKMPP DMA encode failed; disabling DMA for this pipeline and using copy encoder: {}", error);
++                    pipeline.raw_dma_status.store(0, Ordering::Release);
+                     capture.fallback(&config)?;
+                     allow_dma = false;
+                     pipeline.keyframe_requested.store(true, Ordering::Release);
++                } else if raw_mode {
++                    return Err(error);
+                 } else if errors.should_log("copy_encode") {
+                     error!("RKMPP copy encode failed: {}", error);
+                 }
+@@ -427,3 +559,160 @@ fn run(
+     drop(active);
+     Ok(())
+ }
++
++struct OwnedRaw {
++    encoder: DmaEncoder,
++    buffer: DmaBuffer,
++    pitch: usize,
++    height: usize,
++    padded_height: usize,
++    nv12: bool,
++    size: usize,
++}
++
++impl OwnedRaw {
++    fn new(stream: &CaptureStream, config: &SharedVideoPipelineConfig) -> Result<Self> {
++        let format = match stream.format() {
++            PixelFormat::Nv12 => DmaFormat::Nv12,
++            PixelFormat::Yuyv => DmaFormat::Yuyv,
++            PixelFormat::Uyvy => DmaFormat::Uyvy,
++            _ => return Err(AppError::VideoError("Unsupported raw MPP input".into())),
++        };
++        let nv12 = matches!(format, DmaFormat::Nv12);
++        let pitch = stream.stride() as usize;
++        let height = config.resolution.height as usize;
++        let padded_height = (height + 15) & !15;
++        let visible = config.resolution.width as usize * if nv12 { 1 } else { 2 };
++        if pitch < visible || pitch > 16384 || pitch % 16 != 0 {
++            return Err(AppError::VideoError(
++                "Unsupported raw input byte stride".into(),
++            ));
++        }
++        let luma_bytes = pitch * padded_height;
++        let size = if nv12 { luma_bytes * 3 / 2 } else { luma_bytes };
++        let buffer = DmaBuffer::new(size).map_err(AppError::VideoError)?;
++        let encoder = DmaEncoder::new(
++            DmaEncoderConfig {
++                width: config.resolution.width,
++                height: height as u32,
++                stride: pitch as u32,
++                vertical_stride: padded_height as u32,
++                format,
++                hevc: false,
++                fps: config.fps,
++                bitrate_kbps: config.bitrate_kbps(),
++                gop: config.gop_size(),
++            },
++            vec![buffer.export().map_err(AppError::VideoError)?],
++        )
++        .map_err(AppError::VideoError)?;
++        Ok(Self {
++            encoder,
++            buffer,
++            pitch,
++            height,
++            padded_height,
++            nv12,
++            size,
++        })
++    }
++
++    fn encode(&mut self, input: &[u8], pts: i64, force: bool) -> Result<Vec<u8>> {
++        let (pitch, height, padded) = (self.pitch, self.height, self.padded_height);
++        let visible = pitch * height;
++        let required = if self.nv12 { visible * 3 / 2 } else { visible };
++        if input.len() < required {
++            return Err(AppError::VideoError(
++                "Short raw frame for MPP staging slot".into(),
++            ));
++        }
++        self.buffer
++            .with_write(|output| {
++                copy_rows(&input[..visible], &mut output[..pitch * padded], pitch);
++                if self.nv12 {
++                    copy_rows(
++                        &input[visible..required],
++                        &mut output[pitch * padded..],
++                        pitch,
++                    );
++                }
++                Ok(())
++            })
++            .map_err(AppError::VideoError)?;
++        // The slot remains exclusive until MPP returns the complete packet.
++        unsafe { self.encoder.encode(0, self.size, None, pts, force) }.map_err(AppError::VideoError)
++    }
++}
++
++fn copy_rows(visible: &[u8], padded: &mut [u8], pitch: usize) {
++    padded[..visible.len()].copy_from_slice(visible);
++    for row in padded[visible.len()..].chunks_exact_mut(pitch) {
++        row.copy_from_slice(&visible[visible.len() - pitch..]);
++    }
++}
++
++fn admit_raw_frame(next: &mut Option<Instant>, fps: u32, now: Instant) -> bool {
++    let period = Duration::from_nanos(1_000_000_000 / fps.clamp(1, 30) as u64);
++    if let Some(deadline) = *next {
++        if now < deadline {
++            return false;
++        }
++        // Preserve cadence without catching up on frames after a long stall.
++        *next = Some((deadline + period).max(now + period / 2));
++    } else {
++        *next = Some(now + period);
++    }
++    true
++}
++
++fn dma_packet(
++    pipeline: &SharedVideoPipeline,
++    config: &SharedVideoPipelineConfig,
++    packet: Vec<u8>,
++    pts: i64,
++) -> EncodedVideoFrame {
++    let data = Bytes::from(packet);
++    let is_keyframe = match config.output_codec {
++        VideoEncoderType::H264 => h264_bitstream::is_keyframe(&data),
++        VideoEncoderType::H265 => h265_bitstream::is_keyframe(&data),
++        _ => false,
++    };
++    let (data, is_keyframe) =
++        pipeline.inspect_and_parameterize_packet(config.output_codec, data, is_keyframe);
++    EncodedVideoFrame {
++        data,
++        pts_ms: pts,
++        is_keyframe,
++        codec: config.output_codec,
++        sequence: pipeline.sequence.fetch_add(1, Ordering::Relaxed) + 1,
++        duration: Duration::from_micros(1_000_000 / config.fps.max(1) as u64),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn raw_60_fps_input_is_sampled_at_30() {
++        let start = Instant::now();
++        let mut next = None;
++        let accepted = (0..120)
++            .filter(|frame| {
++                admit_raw_frame(
++                    &mut next,
++                    30,
++                    start + Duration::from_nanos(frame * 1_000_000_000 / 60),
++                )
++            })
++            .count();
++        assert_eq!(accepted, 60);
++    }
++
++    #[test]
++    fn raw_copy_pads_only_after_the_visible_rows() {
++        let mut output = [0; 6];
++        copy_rows(&[1, 2, 3, 4], &mut output, 2);
++        assert_eq!(output, [1, 2, 3, 4, 3, 4]);
++    }
++}
+diff --git a/src/video/pipeline/encoder_state.rs b/src/video/pipeline/encoder_state.rs
+index 5f0ad69933cf96daade8aa2b22e2becba7323860..d07d7b62d8678c2989200d30814d8d288fc5847b 100644
+--- a/src/video/pipeline/encoder_state.rs
++++ b/src/video/pipeline/encoder_state.rs
+@@ -358,10 +358,10 @@ pub(super) fn build_encoder_state(
+         )
+     {
+         info!(
+-            "Initializing FFmpeg HW MJPEG->{} pipeline (no fallback)",
++            "Initializing FFmpeg HW MJPEG->{} pipeline",
+             config.output_codec
+         );
+-        let pipeline = HwMjpegH26xPipeline::new(HwMjpegH26xConfig {
++        match HwMjpegH26xPipeline::new(HwMjpegH26xConfig {
+             decoder: "mjpeg_rkmpp".to_string(),
+             encoder: selected_codec_name.clone(),
+             width: config.resolution.width as i32,
+@@ -370,33 +370,40 @@ pub(super) fn build_encoder_state(
+             bitrate_kbps: config.bitrate_kbps() as i32,
+             gop: config.gop_size() as i32,
+             thread_count: 1,
+-        })
+-        .map_err(|e| {
+-            let detail = if e.is_empty() {
+-                ffmpeg_hw_last_error()
+-            } else {
+-                e
+-            };
+-            AppError::VideoError(format!(
+-                "FFmpeg HW MJPEG->{} init failed: {}",
+-                config.output_codec, detail
+-            ))
+-        })?;
+-        info!("Using FFmpeg HW MJPEG->{} pipeline", config.output_codec);
+-        return Ok(EncoderThreadState {
+-            encoder: None,
+-            mjpeg_decoder: None,
+-            nv12_converter: None,
+-            yuv420p_converter: None,
+-            encoder_needs_yuv420p: false,
+-            #[cfg(feature = "rkmpp")]
+-            ffmpeg_hw_pipeline: Some(pipeline),
+-            #[cfg(feature = "rkmpp")]
+-            ffmpeg_hw_enabled: true,
+-            fps: config.fps,
+-            codec: config.output_codec,
+-            input_format: config.input_format,
+-        });
++        }) {
++            Ok(pipeline) => {
++                info!("Using FFmpeg HW MJPEG->{} pipeline", config.output_codec);
++                return Ok(EncoderThreadState {
++                    encoder: None,
++                    mjpeg_decoder: None,
++                    nv12_converter: None,
++                    yuv420p_converter: None,
++                    encoder_needs_yuv420p: false,
++                    #[cfg(feature = "rkmpp")]
++                    ffmpeg_hw_pipeline: Some(pipeline),
++                    #[cfg(feature = "rkmpp")]
++                    ffmpeg_hw_enabled: true,
++                    fps: config.fps,
++                    codec: config.output_codec,
++                    input_format: config.input_format,
++                });
++            }
++            Err(error) => {
++                let detail = if error.is_empty() {
++                    ffmpeg_hw_last_error()
++                } else {
++                    error
++                };
++                if config.video_pipeline.is_some() {
++                    return Err(AppError::VideoError(format!("RK3288 hardware MJPEG unavailable: {detail}")));
++                }
++                tracing::warn!(
++                    "Hardware MJPEG decoding unavailable: {}. Using software MJPEG decoding with {}",
++                    detail,
++                    selected_codec_name,
++                );
++            }
++        }
+     }
+ 
+     let (mjpeg_decoder, pipeline_input_format) = if needs_mjpeg_decode {
+diff --git a/src/video/pipeline/hybrid.rs b/src/video/pipeline/hybrid.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b821aad086d0a771a09995496a065784f9b287e
+--- /dev/null
++++ b/src/video/pipeline/hybrid.rs
+@@ -0,0 +1,442 @@
++//! Bounded RK3288 MJPEG decode workers feeding exclusively leased MPP input.
++use super::*;
++use crate::video::capture::status::capture_recovery_status;
++use hwcodec::rkmpp_dmabuf::{DmaBuffer, DmaEncoder, DmaEncoderConfig, DmaFormat, JpegWorker};
++use std::sync::mpsc;
++
++const NV12_SIZE: usize = 1920 * 1088 * 3 / 2;
++const SLOT_COUNT: usize = 6;
++const WORKER_CPUS: [usize; 3] = [1, 2, 3];
++type FreeSlots = Arc<ParkingMutex<Vec<(usize, DmaBuffer)>>>;
++
++struct Slot {
++    free: FreeSlots,
++    item: Option<(usize, DmaBuffer)>,
++}
++
++impl Slot {
++    fn take(free: &FreeSlots) -> Option<Self> {
++        let item = free.lock().pop()?;
++        Some(Self {
++            free: free.clone(),
++            item: Some(item),
++        })
++    }
++}
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        if let Some(item) = self.item.take() {
++            self.free.lock().push(item);
++        }
++    }
++}
++
++struct Job {
++    bytes: Vec<u8>,
++    buffers: Arc<FrameBufferPool>,
++    sequence: u64,
++    pts: i64,
++}
++
++impl Drop for Job {
++    fn drop(&mut self) {
++        self.buffers.put(std::mem::take(&mut self.bytes));
++    }
++}
++
++struct Ready {
++    pts: i64,
++    slot: Slot,
++}
++
++fn configure_worker(cpu: usize) -> std::io::Result<()> {
++    unsafe {
++        let mut set: libc::cpu_set_t = std::mem::zeroed();
++        libc::CPU_ZERO(&mut set);
++        libc::CPU_SET(cpu, &mut set);
++        let thread = libc::pthread_self();
++        let size = std::mem::size_of_val(&set);
++        let mut ret = libc::pthread_setaffinity_np(thread, size, &set);
++        if ret == 0 {
++            ret = libc::pthread_getaffinity_np(thread, size, &mut set);
++        }
++        if ret != 0 {
++            return Err(std::io::Error::from_raw_os_error(ret));
++        }
++        if libc::CPU_COUNT(&set) != 1 || !libc::CPU_ISSET(cpu, &set) {
++            return Err(std::io::Error::other("decoder affinity read-back mismatch"));
++        }
++        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
++        if libc::setpriority(libc::PRIO_PROCESS, tid, 5) != 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        if libc::getpriority(libc::PRIO_PROCESS, tid) != 5 {
++            return Err(std::io::Error::other("decoder nice read-back mismatch"));
++        }
++        info!("RK3288 MJPEG worker tid={} CPU={} nice=5", tid, cpu);
++        Ok(())
++    }
++}
++
++pub(super) async fn start(
++    pipeline: Arc<SharedVideoPipeline>,
++    stream: Option<CaptureStream>,
++    config: SharedVideoPipelineConfig,
++    device: std::path::PathBuf,
++    buffer_count: u32,
++    bridge: BridgeContext,
++) -> Result<()> {
++    let mut free = Vec::with_capacity(SLOT_COUNT);
++    let mut fds = Vec::with_capacity(SLOT_COUNT);
++    for index in 0..SLOT_COUNT {
++        let buffer = DmaBuffer::new(NV12_SIZE).map_err(AppError::VideoError)?;
++        fds.push(buffer.export().map_err(AppError::VideoError)?);
++        free.push((index, buffer));
++    }
++    let encoder = DmaEncoder::new(
++        DmaEncoderConfig {
++            width: 1920,
++            height: 1080,
++            stride: 1920,
++            vertical_stride: 1088,
++            format: DmaFormat::Nv12,
++            hevc: false,
++            fps: config.fps,
++            bitrate_kbps: config.bitrate_kbps(),
++            gop: config.gop_size(),
++        },
++        fds,
++    )
++    .map_err(AppError::VideoError)?;
++    let free = Arc::new(ParkingMutex::new(free));
++    let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
++    let (startup, started) = tokio::sync::oneshot::channel();
++    *pipeline.cmd_tx.write() = Some(commands);
++    pipeline.running_flag.store(true, Ordering::Release);
++    let _ = pipeline.encoder_done.send(false);
++    let _ = pipeline.running.send(true);
++    let supervisor = pipeline.clone();
++
++    if let Err(error) = spawn_video_worker("rk3288-hybrid", move || {
++        let _completion = super::dmabuf::Completion(supervisor.clone());
++        let jobs = Arc::new(FrameMailbox::<Job>::new());
++        let ready = Arc::new(FrameMailbox::<Ready>::new());
++        let mut encoder = encoder;
++        std::thread::scope(|scope| {
++            let (init, initialized) = mpsc::channel();
++            for cpu in WORKER_CPUS {
++                let init = init.clone();
++                let (jobs, ready, free, pipeline) = (
++                    jobs.clone(),
++                    ready.clone(),
++                    free.clone(),
++                    supervisor.clone(),
++                );
++                scope.spawn(move || {
++                    let worker = configure_worker(cpu)
++                        .map_err(|e| e.to_string())
++                        .and_then(|_| JpegWorker::new());
++                    let mut decoder = match worker {
++                        Ok(decoder) => {
++                            let _ = init.send(Ok(()));
++                            decoder
++                        }
++                        Err(error) => {
++                            let _ = init.send(Err(error));
++                            return;
++                        }
++                    };
++                    while let Some((job, ())) = jobs.receive_when(|| Some(())) {
++                        let Some(mut slot) = Slot::take(&free) else {
++                            pipeline.record_mjpeg_drop(MjpegDropReason::WorkersBusy);
++                            continue;
++                        };
++                        let buffer = &mut slot.item.as_mut().expect("leased slot").1;
++                        if let Err(error) = decoder.decode(&job.bytes, buffer) {
++                            debug!("Dropped RK3288 MJPEG frame {}: {}", job.sequence, error);
++                            continue;
++                        }
++                        pipeline
++                            .mjpeg_decoded_frames
++                            .fetch_add(1, Ordering::Relaxed);
++                        if ready.publish(job.sequence, Ready { pts: job.pts, slot })
++                            != PublishResult::Published
++                        {
++                            pipeline
++                                .decoded_frames_not_encoded
++                                .fetch_add(1, Ordering::Relaxed);
++                        }
++                    }
++                });
++            }
++            drop(init);
++            for _ in WORKER_CPUS {
++                match initialized.recv() {
++                    Ok(Ok(())) => {}
++                    failed => {
++                        jobs.close();
++                        ready.close();
++                        let _ = startup.send(Err(AppError::VideoError(format!(
++                            "RK3288 decoder startup failed: {failed:?}"
++                        ))));
++                        return;
++                    }
++                }
++            }
++            last_pool_log(&free, "ready");
++            let _ = startup.send(Ok(()));
++            let (capture_jobs, capture_ready, capture_pipeline) =
++                (jobs.clone(), ready.clone(), supervisor.clone());
++            let capture_config = config.clone();
++            scope.spawn(move || {
++                capture(
++                    capture_pipeline,
++                    stream,
++                    capture_config,
++                    capture_jobs,
++                    capture_ready,
++                    device,
++                    buffer_count,
++                    bridge,
++                )
++            });
++            let mut last_keyframe = None::<Instant>;
++            let mut fps_window = Instant::now();
++            let mut frames = 0u32;
++            while let Some((frame, ())) = ready.receive_when(|| Some(())) {
++                if !supervisor.running_flag.load(Ordering::Acquire) {
++                    break;
++                }
++                while let Ok(PipelineCmd::SetBitrate { preset }) = command_rx.try_recv() {
++                    if let Err(error) = encoder.reconfigure(
++                        preset.bitrate_kbps(),
++                        config.fps * rk3288_keyframe_interval().as_secs() as u32,
++                    ) {
++                        warn!("Cannot change RK3288 bitrate: {}", error);
++                    }
++                    last_keyframe = None;
++                }
++                let Some(reservations) = supervisor.reserve_outputs() else {
++                    continue;
++                };
++                if reservations.is_empty() {
++                    continue;
++                }
++                let force = supervisor.keyframe_requested.swap(false, Ordering::AcqRel)
++                    || last_keyframe
++                        .is_none_or(|last| last.elapsed() >= rk3288_keyframe_interval());
++                let index = frame.slot.item.as_ref().expect("leased slot").0;
++                // The lease is retained until the synchronous MPP completion barrier.
++                supervisor
++                    .encoded_input_frames
++                    .fetch_add(1, Ordering::Relaxed);
++                match unsafe { encoder.encode(index, NV12_SIZE, None, frame.pts, force) } {
++                    Ok(packet) => {
++                        let packet = Bytes::from(packet);
++                        let is_keyframe = h264_bitstream::is_keyframe(&packet);
++                        let (data, is_keyframe) = supervisor.inspect_and_parameterize_packet(
++                            VideoEncoderType::H264,
++                            packet,
++                            is_keyframe,
++                        );
++                        if is_keyframe {
++                            last_keyframe = Some(Instant::now());
++                        }
++                        supervisor.broadcast_encoded_batch(
++                            vec![Arc::new(EncodedVideoFrame {
++                                data,
++                                pts_ms: frame.pts,
++                                is_keyframe,
++                                sequence: supervisor.sequence.fetch_add(1, Ordering::Relaxed) + 1,
++                                duration: Duration::from_micros(
++                                    1_000_000 / config.fps.max(1) as u64,
++                                ),
++                                codec: VideoEncoderType::H264,
++                            })]
++                            .into(),
++                            reservations,
++                        );
++                        frames += 1;
++                        if fps_window.elapsed() >= Duration::from_secs(1) {
++                            supervisor.stats.lock().current_fps =
++                                frames as f32 / fps_window.elapsed().as_secs_f32();
++                            frames = 0;
++                            fps_window = Instant::now();
++                        }
++                    }
++                    Err(error) => {
++                        warn!("RK3288 hybrid hardware encoding stopped: {}", error);
++                        break;
++                    }
++                }
++            }
++            supervisor.running_flag.store(false, Ordering::Release);
++            jobs.close();
++            ready.close();
++        });
++        last_pool_log(&free, "released");
++    }) {
++        pipeline.running_flag.store(false, Ordering::Release);
++        pipeline.clear_cmd_tx();
++        let _ = pipeline.encoder_done.send(true);
++        let _ = pipeline.running.send(false);
++        return Err(AppError::VideoError(error.to_string()));
++    }
++    started
++        .await
++        .map_err(|e| AppError::VideoError(e.to_string()))?
++}
++
++fn last_pool_log(free: &FreeSlots, state: &str) {
++    info!(
++        "RK3288 NV12 pool {}: {}/{} buffers free",
++        state,
++        free.lock().len(),
++        SLOT_COUNT
++    );
++}
++
++#[allow(clippy::too_many_arguments)]
++fn capture(
++    pipeline: Arc<SharedVideoPipeline>,
++    mut stream: Option<CaptureStream>,
++    config: SharedVideoPipelineConfig,
++    jobs: Arc<FrameMailbox<Job>>,
++    ready: Arc<FrameMailbox<Ready>>,
++    device: std::path::PathBuf,
++    buffer_count: u32,
++    bridge: BridgeContext,
++) {
++    let policy = CaptureRecoveryPolicy::new(config.control_mode);
++    let mut failures = 0u32;
++    let buffers = Arc::new(FrameBufferPool::new(5));
++    let mut sequence = 0u64;
++    let mut idle_since = None;
++    while pipeline.running_flag.load(Ordering::Acquire) {
++        if pipeline.subscriber_count() == 0 {
++            if idle_since.get_or_insert_with(Instant::now).elapsed()
++                >= Duration::from_secs(AUTO_STOP_GRACE_PERIOD_SECS)
++            {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(20));
++            continue;
++        }
++        idle_since = None;
++        if stream.is_none() {
++            match open_capture_stream_for_retry(
++                &device,
++                config.resolution,
++                config.input_format,
++                config.fps,
++                buffer_count.max(2),
++                Duration::from_secs(2),
++                bridge.clone(),
++                config.control_mode,
++                is_device_lost_message,
++            ) {
++                CaptureOpenResult::Opened(opened) => {
++                    if opened.resolution() != config.resolution
++                        || opened.format() != config.input_format
++                    {
++                        *pipeline.pending_sync_geometry.lock() =
++                            Some((opened.resolution(), opened.format()));
++                        break;
++                    }
++                    stream = Some(opened);
++                    pipeline.keyframe_requested.store(true, Ordering::Release);
++                }
++                CaptureOpenResult::NoSignal(status) => {
++                    failures = failures.saturating_add(1);
++                    wait_for_capture(&pipeline, &bridge, &policy, failures, status);
++                    continue;
++                }
++                CaptureOpenResult::DeviceLost(reason) => {
++                    pipeline.mark_device_lost(reason);
++                    break;
++                }
++                CaptureOpenResult::Fatal => break,
++            }
++        }
++        let mut bytes = buffers.take(0);
++        match stream
++            .as_mut()
++            .expect("opened capture")
++            .next_into(&mut bytes)
++        {
++            Ok(meta) if meta.bytes_used >= MIN_CAPTURE_FRAME_SIZE => {
++                failures = 0;
++                bytes.truncate(meta.bytes_used);
++                sequence += 1;
++                pipeline.notify_state(PipelineStateNotification::streaming(
++                    config.resolution,
++                    PixelFormat::Mjpeg,
++                    config.fps,
++                ));
++                if pipeline.snapshot_slot.pending() {
++                    pipeline.snapshot_slot.publish(&VideoFrame::from_vec(
++                        bytes.clone(),
++                        config.resolution,
++                        PixelFormat::Mjpeg,
++                        0,
++                        sequence,
++                    ));
++                }
++                if jobs.publish(
++                    sequence,
++                    Job {
++                        bytes,
++                        buffers: buffers.clone(),
++                        sequence,
++                        pts: pipeline.pts_ms(),
++                    },
++                ) == PublishResult::Replaced
++                {
++                    pipeline.record_mjpeg_drop(MjpegDropReason::PendingCapture);
++                }
++            }
++            Ok(_) => buffers.put(bytes),
++            Err(CaptureReadError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
++                buffers.put(bytes);
++            }
++            Err(error) => {
++                buffers.put(bytes);
++                let status = match error {
++                    CaptureReadError::Io(io) => {
++                        if classify_capture_io_error(&io) == CaptureIoErrorKind::DeviceLost
++                            || is_device_lost_message(&io.to_string())
++                        {
++                            pipeline.mark_device_lost(io.to_string());
++                            break;
++                        }
++                        capture_recovery_status(config.control_mode, &io)
++                    }
++                    CaptureReadError::SourceChanged => SignalStatus::NoSignal,
++                };
++                stream = None;
++                failures = failures.saturating_add(1);
++                wait_for_capture(&pipeline, &bridge, &policy, failures, status);
++            }
++        }
++    }
++    jobs.close();
++    ready.close();
++}
++
++fn wait_for_capture(
++    pipeline: &SharedVideoPipeline,
++    bridge: &BridgeContext,
++    policy: &CaptureRecoveryPolicy,
++    failures: u32,
++    status: SignalStatus,
++) {
++    let delay = policy.retry_delay(failures);
++    pipeline.notify_state(PipelineStateNotification::no_signal(
++        status,
++        Some(delay.as_millis() as u64),
++    ));
++    wait_for_source_change(bridge, delay, || {
++        pipeline.running_flag.load(Ordering::Acquire)
++    });
++}
+diff --git a/src/video/pipeline/shared.rs b/src/video/pipeline/shared.rs
+index bbc7aaef4130c57777f2cb0a9d2591b4b264d15d..88872b8fbca817cf99bcbe0a8db554a0bc6563ff 100644
+--- a/src/video/pipeline/shared.rs
++++ b/src/video/pipeline/shared.rs
+@@ -39,6 +39,10 @@ use super::mjpeg_admission::{MjpegAdmissionPolicy, MjpegAdmissionStage, MjpegDro
+ #[path = "dmabuf.rs"]
+ mod dmabuf;
+ 
++#[cfg(all(target_os = "linux", feature = "rkmpp"))]
++#[path = "hybrid.rs"]
++mod hybrid;
++
+ #[cfg(any(test, all(target_os = "linux", feature = "rkmpp")))]
+ fn rkmpp_dma_eligible(
+     backend: Option<EncoderBackend>,
+@@ -154,6 +158,17 @@ use crate::video::recovery::{wait_for_source_change, CaptureRecoveryPolicy};
+ use crate::video::signal::SignalStatus;
+ 
+ const MIN_CAPTURE_FRAME_SIZE: usize = 128;
++
++#[cfg(feature = "rkmpp")]
++fn rk3288_keyframe_interval() -> Duration {
++    static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *INTERVAL.get_or_init(|| {
++        let seconds = std::env::var("ONE_KVM_RK3288_GOP_SECONDS")
++            .ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(1).clamp(1, 4);
++        Duration::from_secs(seconds)
++    })
++}
++
+ const OUTPUT_BACKPRESSURE_GRACE_NS: u64 = 10_000_000;
+ 
+ fn sustained_output_backpressure(started_ns: u64, now_ns: u64) -> bool {
+@@ -354,6 +369,7 @@ pub struct SharedVideoPipelineConfig {
+     pub output_codec: VideoEncoderType,
+     /// Bitrate preset (replaces raw bitrate_kbps)
+     pub bitrate_preset: crate::video::codec::BitratePreset,
++    pub video_pipeline: Option<crate::config::VideoPipelineMode>,
+     /// Target FPS
+     pub fps: u32,
+     /// Encoder backend (None = auto select best available)
+@@ -368,6 +384,7 @@ impl Default for SharedVideoPipelineConfig {
+             input_format: PixelFormat::Yuyv,
+             output_codec: VideoEncoderType::H264,
+             bitrate_preset: crate::video::codec::BitratePreset::Balanced,
++            video_pipeline: None,
+             fps: 30,
+             encoder_backend: None,
+         }
+@@ -391,6 +408,10 @@ impl SharedVideoPipelineConfig {
+ 
+     /// Get effective GOP size
+     pub fn gop_size(&self) -> u32 {
++        #[cfg(feature = "rkmpp")]
++        if self.video_pipeline.is_some() {
++            return self.fps * rk3288_keyframe_interval().as_secs() as u32;
++        }
+         self.bitrate_preset.gop_size(self.fps)
+     }
+ 
+@@ -560,9 +581,8 @@ pub struct SharedVideoPipeline {
+     parameter_sets: ParkingMutex<CachedH26xParameterSets>,
+     /// Most recent random-access frame with all decoder parameter sets.
+     bootstrap_frame: ParkingRwLock<Option<Arc<EncodedVideoFrame>>>,
+-    /// Pipeline start time for monotonic PTS calculation (microseconds from process start).
+-    /// Uses AtomicI64 instead of Mutex for lock-free access.
+-    pipeline_start_time_us: AtomicI64,
++    raw_dma_status: std::sync::atomic::AtomicU8,
++    last_hardware_keyframe_ms: AtomicI64,
+     pending_sync_geometry: ParkingMutex<Option<(Resolution, PixelFormat)>>,
+     device_lost_reason: ParkingMutex<Option<String>>,
+     state_notifier: ParkingRwLock<Option<Arc<dyn Fn(PipelineStateNotification) + Send + Sync>>>,
+@@ -619,7 +639,8 @@ impl SharedVideoPipeline {
+             keyframe_requested: AtomicBool::new(false),
+             parameter_sets: ParkingMutex::new(CachedH26xParameterSets::default()),
+             bootstrap_frame: ParkingRwLock::new(None),
+-            pipeline_start_time_us: AtomicI64::new(0),
++            raw_dma_status: std::sync::atomic::AtomicU8::new(0),
++            last_hardware_keyframe_ms: AtomicI64::new(-1000),
+             pending_sync_geometry: ParkingMutex::new(None),
+             device_lost_reason: ParkingMutex::new(None),
+             state_notifier: ParkingRwLock::new(None),
+@@ -1090,7 +1111,13 @@ impl SharedVideoPipeline {
+         *self.bootstrap_frame.write() = None;
+ 
+         let mut config = self.config.read().await.clone();
+-        let parallel_mjpeg_decode = should_parallel_decode_mjpeg(&config);
++        self.raw_dma_status.store(0, Ordering::Release);
++        if config.video_pipeline.is_some() {
++            if config.output_codec != VideoEncoderType::H264 {
++                return Err(AppError::VideoError("RK3288 video pipelines require H.264".into()));
++            }
++            config.encoder_backend = Some(EncoderBackend::Rkmpp);
++        }
+         {
+             let mut last = self.last_state_notification.lock();
+             *last = None;
+@@ -1117,6 +1144,14 @@ impl SharedVideoPipeline {
+                 let negotiated_fmt = s.format();
+                 let previous = (config.resolution, config.input_format, config.fps);
+                 config.align_source_fps(s.source_fps());
++                if config.video_pipeline.is_some() {
++                    if negotiated_res.width != 1920 || negotiated_res.height != 1080 {
++                        return Err(AppError::VideoError("RK3288 video pipelines require 1920x1080 capture".into()));
++                    }
++                    if matches!(negotiated_fmt, PixelFormat::Nv12 | PixelFormat::Yuyv | PixelFormat::Uyvy) {
++                        config.fps = s.source_fps().unwrap_or(f64::from(config.fps)).round().clamp(1.0, 30.0) as u32;
++                    }
++                }
+                 config.resolution = negotiated_res;
+                 config.input_format = negotiated_fmt;
+                 if previous != (config.resolution, config.input_format, config.fps) {
+@@ -1154,7 +1189,32 @@ impl SharedVideoPipeline {
+         };
+ 
+         #[cfg(all(target_os = "linux", feature = "rkmpp"))]
+-        if dmabuf::eligible(&config) {
++        if config.video_pipeline.is_some() {
++            use crate::config::VideoPipelineMode;
++            match config.input_format {
++                PixelFormat::Mjpeg if config.video_pipeline == Some(VideoPipelineMode::Hybrid) => {
++                    return hybrid::start(
++                        self.clone(), preopened.take(), config, device_path, buffer_count,
++                        BridgeContext::from_parts(subdev_path, parse_bridge_kind(bridge_kind.as_deref())),
++                    ).await;
++                }
++                PixelFormat::Mjpeg => {}
++                PixelFormat::Nv12 | PixelFormat::Yuyv | PixelFormat::Uyvy => {
++                    let stream = preopened.take().ok_or_else(|| {
++                        AppError::VideoError("Raw pipeline is waiting for 1080p YUV input".into())
++                    })?;
++                    return dmabuf::start_raw(
++                        self.clone(), stream, config, device_path, buffer_count,
++                        BridgeContext::from_parts(subdev_path, parse_bridge_kind(bridge_kind.as_deref())),
++                    );
++                }
++                _ => return Err(AppError::VideoError("Unsupported RK3288 capture format".into())),
++            }
++        }
++        let parallel_mjpeg_decode = config.video_pipeline.is_none() && should_parallel_decode_mjpeg(&config);
++
++        #[cfg(all(target_os = "linux", feature = "rkmpp"))]
++        if config.video_pipeline.is_none() && dmabuf::eligible(&config) {
+             if let Some(stream) = preopened.as_ref().filter(|s| s.supports_rkmpp_dmabuf()) {
+                 match dmabuf::prepare(stream, &config) {
+                     Ok(encoder) => {
+@@ -1836,7 +1896,8 @@ impl SharedVideoPipeline {
+                 AppError::VideoError("FFmpeg HW pipeline not initialized".to_string())
+             })?;
+ 
+-            if self.keyframe_requested.swap(false, Ordering::AcqRel) {
++            let elapsed_ms = pts_ms - self.last_hardware_keyframe_ms.load(Ordering::Relaxed);
++            if self.keyframe_requested.swap(false, Ordering::AcqRel) || elapsed_ms >= rk3288_keyframe_interval().as_millis() as i64 {
+                 pipeline.request_keyframe();
+                 debug!("[Pipeline] FFmpeg HW keyframe requested");
+             }
+@@ -1853,6 +1914,9 @@ impl SharedVideoPipeline {
+             if let Some((data, is_keyframe)) = packet {
+                 let (data, is_keyframe) =
+                     self.inspect_and_parameterize_packet(codec, Bytes::from(data), is_keyframe);
++                if is_keyframe {
++                    self.last_hardware_keyframe_ms.store(pts_ms, Ordering::Relaxed);
++                }
+                 let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                 return Ok(vec![EncodedVideoFrame {
+                     data,
+@@ -1963,25 +2027,9 @@ impl SharedVideoPipeline {
+     }
+ 
+     fn pts_ms(&self) -> i64 {
+-        let current_ts_us = PROCESS_START
+-            .get_or_init(Instant::now)
+-            .elapsed()
+-            .as_micros() as i64;
+-        let start_ts_us = self.pipeline_start_time_us.load(Ordering::Acquire);
+-        let start_ts_us = if start_ts_us == 0 {
+-            match self.pipeline_start_time_us.compare_exchange(
+-                0,
+-                current_ts_us,
+-                Ordering::AcqRel,
+-                Ordering::Acquire,
+-            ) {
+-                Ok(_) => current_ts_us,
+-                Err(existing) => existing,
+-            }
+-        } else {
+-            start_ts_us
+-        };
+-        current_ts_us.saturating_sub(start_ts_us) / 1000
++        // A WebRTC track can survive an encoder restart. Keep one time base
++        // across capture/bitrate/mode changes so its RTP clock never restarts.
++        PROCESS_START.get_or_init(Instant::now).elapsed().as_millis() as i64
+     }
+ 
+     /// Stop the pipeline (non-blocking, does not wait for capture thread to exit)
+@@ -2082,6 +2130,20 @@ impl SharedVideoPipeline {
+     }
+ 
+     /// Get current config
++    pub(crate) async fn active_capture_layout(&self) -> Option<(PixelFormat, Option<bool>)> {
++        let layout = self.last_state_notification.lock().clone()?;
++        if layout.state != "streaming" {
++            return None;
++        }
++        let format = self.config.read().await.input_format;
++        let zero_copy = match self.raw_dma_status.load(Ordering::Acquire) {
++            1 => Some(false),
++            2 => Some(true),
++            _ => None,
++        };
++        Some((format, zero_copy))
++    }
++
+     pub async fn config(&self) -> SharedVideoPipelineConfig {
+         self.config.read().await.clone()
+     }
+@@ -2306,14 +2368,14 @@ mod tests {
+         };
+         config.align_source_fps(Some(29.97));
+         assert_eq!(config.fps, 30);
+-        assert_eq!(config.gop_size(), 60);
++        assert_eq!(config.gop_size(), 30);
+         assert_eq!(config.resolution, Resolution::HD1080);
+-        assert_eq!(config.bitrate_kbps(), 8000);
++        assert_eq!(config.bitrate_kbps(), 17000);
+         config.align_source_fps(None);
+         assert_eq!(config.fps, 30);
+         config.align_source_fps(Some(59.94));
+         assert_eq!(config.fps, 60);
+-        assert_eq!(config.gop_size(), 120);
++        assert_eq!(config.gop_size(), 60);
+     }
+ 
+     #[test]
+diff --git a/src/web/handlers/config/stream.rs b/src/web/handlers/config/stream.rs
+index 4717f076981906157a57f3effdef898eb9a8480b..de6e5207f57264502170e86612b685afa10291e2 100644
+--- a/src/web/handlers/config/stream.rs
++++ b/src/web/handlers/config/stream.rs
+@@ -9,7 +9,7 @@ use super::types::{StreamConfigResponse, StreamConfigUpdate};
+ 
+ pub async fn get_stream_config(State(state): State<Arc<AppState>>) -> Json<StreamConfigResponse> {
+     let config = state.config.get();
+-    Json(StreamConfigResponse::from(&config.stream))
++    Json(stream_response(&state, &config.stream).await)
+ }
+ 
+ pub async fn update_stream_config(
+@@ -30,15 +30,42 @@ pub async fn update_stream_config(
+ 
+     let new_stream_config = state.config.get().stream.clone();
+ 
+-    apply_stream_config(
++    if let Err(error) = apply_stream_config(
+         &state,
+         &old_stream_config,
+         &new_stream_config,
+         ConfigApplyOptions::default(),
+-    )
+-    .await?;
++    ).await {
++        if req.video_pipeline.is_some() {
++            state.config.update(|config| config.stream = old_stream_config.clone()).await?;
++            if let Err(rollback_error) = apply_stream_config(
++                &state, &new_stream_config, &old_stream_config, ConfigApplyOptions::default(),
++            ).await {
++                tracing::warn!("Could not restore prior stream pipeline: {}", rollback_error);
++            }
++        }
++        return Err(error);
++    }
+ 
+     state.remote_access.enforce_codec_constraints().await?;
+ 
+-    Ok(Json(StreamConfigResponse::from(&new_stream_config)))
++    Ok(Json(stream_response(&state, &new_stream_config).await))
++}
++
++async fn stream_response(state: &AppState, config: &crate::config::StreamConfig) -> StreamConfigResponse {
++    use crate::config::VideoPipelineMode;
++    use crate::video::types::PixelFormat;
++    let mut response = StreamConfigResponse::from(config);
++    if response.video_pipeline_supported {
++        if let Some((format, zero_copy)) = state.webrtc.active_capture_layout().await {
++            response.actual_input_format = Some(format.to_string());
++            if matches!(format, PixelFormat::Nv12 | PixelFormat::Yuyv | PixelFormat::Uyvy) {
++                response.effective_video_pipeline = Some(VideoPipelineMode::Raw);
++                response.raw_zero_copy = zero_copy;
++            } else if format == PixelFormat::Mjpeg {
++                response.effective_video_pipeline = Some(config.video_pipeline);
++            }
++        }
++    }
++    response
+ }
+diff --git a/src/web/handlers/config/types.rs b/src/web/handlers/config/types.rs
+index 5fe785146ce1f95c72f76646b5a03a96aaf10f93..b57ec523a032936be879470862db914e200ca98d 100644
+--- a/src/web/handlers/config/types.rs
++++ b/src/web/handlers/config/types.rs
+@@ -151,6 +151,11 @@ pub struct StreamConfigResponse {
+     pub mode: StreamMode,
+     pub encoder: EncoderType,
+     pub bitrate_preset: BitratePreset,
++    pub video_pipeline: VideoPipelineMode,
++    pub video_pipeline_supported: bool,
++    pub effective_video_pipeline: Option<VideoPipelineMode>,
++    pub actual_input_format: Option<String>,
++    pub raw_zero_copy: Option<bool>,
+     /// Whether public ICE servers are available (compile-time decision)
+     pub has_public_ice_servers: bool,
+     /// Whether public ICE servers are currently in use (when STUN/TURN are unset)
+@@ -168,6 +173,11 @@ impl From<&StreamConfig> for StreamConfigResponse {
+             mode: config.mode.clone(),
+             encoder: config.encoder.clone(),
+             bitrate_preset: config.bitrate_preset,
++            video_pipeline: config.video_pipeline,
++            video_pipeline_supported: rk3288_video_pipeline_supported(),
++            effective_video_pipeline: None,
++            actual_input_format: None,
++            raw_zero_copy: None,
+             has_public_ice_servers: public_ice::is_configured(),
+             using_public_ice_servers: config.is_using_public_ice_servers(),
+             stun_server: config.stun_server.clone(),
+@@ -184,6 +194,7 @@ pub struct StreamConfigUpdate {
+     pub mode: Option<StreamMode>,
+     pub encoder: Option<EncoderType>,
+     pub bitrate_preset: Option<BitratePreset>,
++    pub video_pipeline: Option<VideoPipelineMode>,
+     /// STUN server URL (e.g., "stun:stun.l.google.com:19302")
+     /// Leave empty to use public ICE servers
+     pub stun_server: Option<String>,
+@@ -198,7 +209,17 @@ pub struct StreamConfigUpdate {
+ 
+ impl StreamConfigUpdate {
+     pub fn validate(&self) -> crate::error::Result<()> {
+-        // BitratePreset is always valid (enum)
++        if self.video_pipeline == Some(VideoPipelineMode::Raw) {
++            return Err(AppError::BadRequest(
++                "Raw video pipeline follows the actual capture format".into(),
++            ));
++        }
++        if self.video_pipeline.is_some() && !rk3288_video_pipeline_supported() {
++            return Err(AppError::BadRequest("RK3288 video pipeline unavailable".into()));
++        }
++        if let Some(preset) = self.bitrate_preset {
++            validate_stream_bitrate(preset)?;
++        }
+         // Validate STUN server format
+         if let Some(ref stun) = self.stun_server {
+             if !stun.is_empty() && !stun.starts_with("stun:") {
+@@ -229,6 +250,9 @@ impl StreamConfigUpdate {
+         if let Some(preset) = self.bitrate_preset {
+             config.bitrate_preset = preset;
+         }
++        if let Some(mode) = self.video_pipeline {
++            config.video_pipeline = mode;
++        }
+         // STUN/TURN settings - empty string means clear (use public servers), Some("value") means set custom
+         if let Some(ref stun) = self.stun_server {
+             config.stun_server = if stun.is_empty() {
+diff --git a/src/web/handlers/config/video.rs b/src/web/handlers/config/video.rs
+index a649fac902064b6dfcceb9fab665b3539ca47efc..256ba73825e15a46f251f4a709e0a1ad1f9c17ca 100644
+--- a/src/web/handlers/config/video.rs
++++ b/src/web/handlers/config/video.rs
+@@ -2,7 +2,7 @@ use axum::{extract::State, Json};
+ use std::sync::Arc;
+ 
+ use crate::config::VideoConfig;
+-use crate::error::Result;
++use crate::error::{AppError, Result};
+ use crate::runtime::{apply_video_config, try_apply_lock};
+ use crate::state::AppState;
+ 
+@@ -39,6 +39,14 @@ pub async fn update_video_config(
+         }
+     }
+     req.validate()?;
++    if crate::config::rk3288_video_pipeline_supported()
++        && (req.width.is_some_and(|width| width != 1920)
++            || req.height.is_some_and(|height| height != 1080))
++    {
++        return Err(AppError::BadRequest(
++            "RK3288 capture settings require 1920x1080".into(),
++        ));
++    }
+ 
+     let _apply_guard = try_apply_lock(&state.config_apply_locks.video, "video")?;
+ 
+diff --git a/src/web/handlers/stream.rs b/src/web/handlers/stream.rs
+index d70b818b8f3376e0d7de82171bc8216baac230ff..3e1a8eb6978c5fb8c36f51d67deaa89b9bfce3a1 100644
+--- a/src/web/handlers/stream.rs
++++ b/src/web/handlers/stream.rs
+@@ -297,6 +297,7 @@ pub async fn stream_set_bitrate(
+     State(state): State<Arc<AppState>>,
+     Json(req): Json<SetBitrateRequest>,
+ ) -> Result<Json<LoginResponse>> {
++    crate::config::validate_stream_bitrate(req.bitrate_preset)?;
+     // Update config
+     state
+         .config
+diff --git a/src/webrtc/universal_session.rs b/src/webrtc/universal_session.rs
+index e123bc4db891cdb87c0dd3bccaa1b604a17e25da..3d065a8d597572e0b2b4cee49024fd90f0ccad96 100644
+--- a/src/webrtc/universal_session.rs
++++ b/src/webrtc/universal_session.rs
+@@ -578,6 +578,7 @@ impl UniversalSession {
+             let mut next_keyframe_retry = Instant::now() + KEYFRAME_RETRY_BASE_DELAY;
+ 
+             let mut frames_sent: u64 = 0;
++            let mut disconnected = false;
+ 
+             loop {
+                 tokio::select! {
+@@ -588,9 +589,22 @@ impl UniversalSession {
+                             break;
+                         }
+                         let state = *state_rx.borrow();
+-                        if matches!(state, ConnectionState::Closed | ConnectionState::Failed | ConnectionState::Disconnected) {
+-                            info!("Session {} closed, stopping receiver", session_id);
+-                            break;
++                        match state {
++                            ConnectionState::Closed | ConnectionState::Failed => {
++                                info!("Session {} closed, stopping receiver", session_id);
++                                break;
++                            }
++                            ConnectionState::Disconnected => disconnected = true,
++                            ConnectionState::Connected if disconnected => {
++                                disconnected = false;
++                                last_sequence = None;
++                                waiting_for_keyframe = true;
++                                keyframe_requests = 1;
++                                next_keyframe_retry = Instant::now() + KEYFRAME_RETRY_BASE_DELAY;
++                                request_keyframe();
++                                info!("Session {} resumed video after ICE recovery", session_id);
++                            }
++                            _ => {}
+                         }
+                     }
+ 
+@@ -613,6 +627,9 @@ impl UniversalSession {
+                             }
+                         };
+ 
++                        if disconnected {
++                            continue;
++                        }
+                         let frame_codec = encoded_frame.codec;
+ 
+                         if frame_codec != expected_codec {
+diff --git a/src/webrtc/webrtc_streamer.rs b/src/webrtc/webrtc_streamer.rs
+index bccbb3fa0137b56c63071271d28f9756961e81a8..526d3917c581428f616ddad1d55c8a07ba833b0e 100644
+--- a/src/webrtc/webrtc_streamer.rs
++++ b/src/webrtc/webrtc_streamer.rs
+@@ -49,6 +49,7 @@ pub struct WebRtcStreamerConfig {
+     pub resolution: Resolution,
+     pub input_format: PixelFormat,
+     pub bitrate_preset: BitratePreset,
++    pub video_pipeline: Option<crate::config::VideoPipelineMode>,
+     pub fps: u32,
+     pub audio_enabled: bool,
+     pub encoder_backend: Option<EncoderBackend>,
+@@ -62,6 +63,7 @@ impl Default for WebRtcStreamerConfig {
+             resolution: Resolution::HD720,
+             input_format: PixelFormat::Mjpeg,
+             bitrate_preset: BitratePreset::Balanced,
++            video_pipeline: None,
+             fps: 30,
+             audio_enabled: false,
+             encoder_backend: None,
+@@ -509,6 +511,7 @@ impl WebRtcStreamer {
+                 input_format: config.input_format,
+                 output_codec: Self::codec_type_to_encoder_type(codec),
+                 bitrate_preset: config.bitrate_preset,
++                video_pipeline: config.video_pipeline,
+                 fps: config.fps,
+                 encoder_backend: config.encoder_backend,
+             }
+@@ -645,7 +648,11 @@ impl WebRtcStreamer {
+                 let profile_level_id = Self::wait_for_h264_profile_level_id(pipeline)
+                     .await
+                     .unwrap_or_else(|| {
+-                        h264_bitstream::FALLBACK_WEBRTC_PROFILE_LEVEL_ID.to_string()
++                        if crate::config::rk3288_video_pipeline_supported() {
++                            "42e029".to_string()
++                        } else {
++                            h264_bitstream::FALLBACK_WEBRTC_PROFILE_LEVEL_ID.to_string()
++                        }
+                     });
+                 Some(h264_bitstream::webrtc_fmtp_line(&profile_level_id))
+             }
+@@ -659,6 +666,10 @@ impl WebRtcStreamer {
+             return Some(profile_level_id);
+         }
+ 
++        // A bounded temporary subscription lets the encoder produce its SPS
++        // before the first real WebRTC sender attaches.
++        let _profile_subscriber = crate::config::rk3288_video_pipeline_supported()
++            .then(|| pipeline.subscribe());
+         let wait = async {
+             loop {
+                 if rx.changed().await.is_err() {
+@@ -1273,7 +1284,28 @@ impl WebRtcStreamer {
+     /// Set bitrate using preset
+     ///
+     /// Note: Hardware encoders (VAAPI, NVENC, etc.) don't support dynamic bitrate changes.
+-    /// This method restarts the pipeline to apply the new bitrate only if the preset actually changed.
++    pub async fn set_video_pipeline(&self, mode: crate::config::VideoPipelineMode) -> Result<()> {
++        {
++            let mut config = self.config.write().await;
++            if config.video_pipeline == Some(mode) {
++                return Ok(());
++            }
++            config.video_pipeline = Some(mode);
++        }
++        self.stop_video_pipeline_and_release().await?;
++        self.reconnect_sessions_to_current_pipeline("video pipeline change").await?;
++        Ok(())
++    }
++
++    pub async fn active_capture_layout(&self) -> Option<(PixelFormat, Option<bool>)> {
++        let pipeline = self.video_pipeline.read().await.as_ref()?.clone();
++        if !pipeline.is_running() {
++            return None;
++        }
++        pipeline.active_capture_layout().await
++    }
++
++    /// Restart capture only when the bitrate actually changes.
+     pub async fn set_bitrate_preset(&self, preset: BitratePreset) -> Result<()> {
+         // Check if preset actually changed
+         let current_preset = self.config.read().await.bitrate_preset;
+diff --git a/web/src/components/HidConfigPopover.vue b/web/src/components/HidConfigPopover.vue
+index 900155332590512d2429668ddd5cea2aa1eb33c6..73a813e6f8e3f9ef5afb91ce95b3174b27d7caa4 100644
+--- a/web/src/components/HidConfigPopover.vue
++++ b/web/src/components/HidConfigPopover.vue
+@@ -165,7 +165,7 @@ function toggleMouseMode() {
+   hidSaving.value = true
+   configStore.updateHid({
+     mouse_absolute: newMode === 'absolute',
+-  }).catch(_e => {
++  }).catch(() => {
+     console.info('[HidConfig] Failed to update mouse mode')
+     toast.error(t('config.updateFailed'))
+   }).finally(() => {
+diff --git a/web/src/components/VideoConfigPopover.vue b/web/src/components/VideoConfigPopover.vue
+index 7d8795eb94cb091e96e134e54814a2e458aa2ff7..ee4719abc9e611a43fd4317b53de8876467d75ce 100644
+--- a/web/src/components/VideoConfigPopover.vue
++++ b/web/src/components/VideoConfigPopover.vue
+@@ -35,6 +35,7 @@ import { useConfigStore } from '@/stores/config'
+ import { useVideoDeviceConfiguration } from '@/composables/useVideoDeviceConfiguration'
+ import type { VideoRotation } from '@/composables/useVideoScaling'
+ import VideoInputFields from '@/components/VideoInputFields.vue'
++import VideoPipelineSelector from '@/components/VideoPipelineSelector.vue'
+ 
+ export type VideoMode = 'mjpeg' | 'h264' | 'h265' | 'vp8' | 'vp9'
+ 
+@@ -173,7 +174,7 @@ const selectedDevice = ref<string>('')
+ const selectedFormat = ref<string>('')
+ const selectedResolution = ref<string>('')
+ const selectedFps = ref<number | null>(30)
+-const selectedBitratePreset = ref<'Speed' | 'Balanced' | 'Quality'>('Balanced')
++const selectedBitratePreset = computed(() => configStore.stream?.bitrate_preset.type)
+ const isDirty = ref(false)
+ 
+ const videoConfiguration = useVideoDeviceConfiguration({
+@@ -185,6 +186,7 @@ const videoConfiguration = useVideoDeviceConfiguration({
+     fps: selectedFps,
+   },
+   active: computed(() => props.open),
++  limitTo1080p: computed(() => configStore.stream?.video_pipeline_supported === true),
+   listenForStreamEvents: true,
+   preferredFormat: device => device.formats.find(format =>
+     isVideoFormatSelectable(format.format, props.videoMode, currentEncoderBackend.value),
+@@ -217,6 +219,11 @@ const videoRotationOptions: VideoRotation[] = [0, 90, 180, 270]
+ // Available codecs for selection (filtered by backend support and enriched with backend info)
+ const availableCodecs = computed(() => {
+   const allAvailable = codecs.value.filter(c => c.available)
++  if (configStore.stream?.video_pipeline_supported) {
++    const allowed = constraints.value?.allowed_codecs
++    return allAvailable.filter(c => (c.id === 'mjpeg' || c.id === 'h264')
++      && (!allowed?.length || allowed.includes(c.id)))
++  }
+ 
+   // Auto mode: show all available with their best (hardware-preferred) backend
+   if (currentEncoderBackend.value === 'auto') {
+@@ -438,16 +445,17 @@ async function applyBitratePreset(preset: 'Speed' | 'Balanced' | 'Quality') {
+   applyingBitrate.value = true
+   try {
+     const bitratePreset: BitratePreset = { type: preset }
+-    await streamApi.setBitratePreset(bitratePreset)
++    await configStore.updateStream({ bitrate_preset: bitratePreset })
+   } catch (e) {
+     console.info('[VideoConfig] Failed to apply bitrate preset:', e)
++    toast.error(t('videoPipeline.bitrateSaveFailed'))
+   } finally {
+     applyingBitrate.value = false
+   }
+ }
+ 
+ function handleBitratePresetChange(preset: 'Speed' | 'Balanced' | 'Quality') {
+-  selectedBitratePreset.value = preset
++  if (selectedBitratePreset.value === preset) return
+   if (props.videoMode !== 'mjpeg') {
+     applyBitratePreset(preset)
+   }
+@@ -455,6 +463,7 @@ function handleBitratePresetChange(preset: 'Speed' | 'Balanced' | 'Quality') {
+ 
+ async function applyVideoConfig() {
+   const [width, height] = selectedResolution.value.split('x').map(Number)
++  if (!isSourceFollowing.value && !availableResolutions.value.some(item => item.width === width && item.height === height)) return
+ 
+   applying.value = true
+   try {
+@@ -652,6 +661,8 @@ watch(
+             </div>
+           </div>
+ 
++          <VideoPipelineSelector v-if="props.open && configStore.stream?.video_pipeline_supported" />
++
+           <!-- Bitrate Preset - Only shown for WebRTC modes -->
+           <div v-if="props.videoMode !== 'mjpeg'" class="space-y-2">
+             <div class="flex items-center gap-1">
+@@ -670,7 +681,7 @@ watch(
+                 @click="handleBitratePresetChange('Speed')"
+               >
+                 <Zap class="size-3.5" />
+-                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateSpeed') }}</span>
++                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateSpeed') }} <small class="block text-muted-foreground">4 Mbps</small></span>
+               </Button>
+               <Button
+                 variant="outline"
+@@ -683,7 +694,7 @@ watch(
+                 @click="handleBitratePresetChange('Balanced')"
+               >
+                 <Scale class="size-3.5" />
+-                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateBalanced') }}</span>
++                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateBalanced') }} <small class="block text-muted-foreground">8 Mbps</small></span>
+               </Button>
+               <Button
+                 variant="outline"
+@@ -696,7 +707,7 @@ watch(
+                 @click="handleBitratePresetChange('Quality')"
+               >
+                 <Image class="size-3.5" />
+-                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateQuality') }}</span>
++                <span class="text-[10px] font-medium">{{ t('actionbar.bitrateQuality') }} <small class="block text-muted-foreground">17 Mbps</small></span>
+               </Button>
+             </div>
+           </div>
+diff --git a/web/src/components/VideoPipelineSelector.vue b/web/src/components/VideoPipelineSelector.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b12cd501f71ee3d1c64d7005bd489bcac98794d
+--- /dev/null
++++ b/web/src/components/VideoPipelineSelector.vue
+@@ -0,0 +1,56 @@
++<script setup lang="ts">
++import { computed, useId, watch } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { toast } from 'vue-sonner'
++import { useConfigStore } from '@/stores/config'
++import type { VideoPipelineMode } from '@/types/generated'
++
++const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
++const store = useConfigStore()
++const { t } = useI18n()
++const group = useId()
++const options = ['hybrid', 'hardware', 'raw'] as const
++const effective = computed(() => store.stream?.effective_video_pipeline)
++const selected = computed(() => effective.value ?? store.stream?.video_pipeline)
++
++watch(() => props.active, (active, _, cleanup) => {
++  if (!active) return
++  const refresh = () => void store.refreshStream().catch(() => {})
++  refresh()
++  const timer = window.setInterval(refresh, 2500)
++  cleanup(() => window.clearInterval(timer))
++}, { immediate: true })
++
++async function choose(mode: VideoPipelineMode) {
++  if (effective.value === 'raw' || mode === 'raw' || selected.value === mode) return
++  try {
++    await store.updateVideoPipeline(mode)
++  } catch {
++    toast.error(t('videoPipeline.saveFailed'))
++    await store.refreshStream()
++  }
++}
++</script>
++
++<template>
++  <fieldset v-if="store.stream?.video_pipeline_supported" class="space-y-2"
++            :disabled="store.videoPipelineApplying">
++    <legend class="mb-1 text-sm font-medium">{{ t('videoPipeline.title') }}</legend>
++    <label v-for="mode in options" :key="mode"
++           class="flex items-start gap-2 rounded-md border p-2 text-sm"
++           :class="selected === mode ? 'border-primary bg-primary/10' : 'border-border'">
++      <input type="radio" class="mt-1 accent-primary" :name="group" :value="mode"
++             :checked="selected === mode" :disabled="mode === 'raw' || effective === 'raw'"
++             @change="choose(mode)">
++      <span>
++        <span class="block font-medium">{{ t(`videoPipeline.${mode}`) }}</span>
++        <span class="block text-xs text-muted-foreground">{{ t(`videoPipeline.${mode}Detail`) }}</span>
++      </span>
++    </label>
++    <p v-if="effective === 'raw'" class="text-xs text-muted-foreground" role="status">
++      {{ t('videoPipeline.rawActive', { format: store.stream?.actual_input_format }) }}
++      {{ store.stream?.raw_zero_copy === true ? t('videoPipeline.zeroCopy')
++         : store.stream?.raw_zero_copy === false ? t('videoPipeline.stagingCopy') : '' }}
++    </p>
++  </fieldset>
++</template>
+diff --git a/web/src/composables/useVideoDeviceConfiguration.ts b/web/src/composables/useVideoDeviceConfiguration.ts
+index dfcf3da283723623523e4622a29cc6810aeeebf5..5569a63e048ffbd8e16b775ec580df0626642270 100644
+--- a/web/src/composables/useVideoDeviceConfiguration.ts
++++ b/web/src/composables/useVideoDeviceConfiguration.ts
+@@ -21,6 +21,7 @@ interface Options {
+   devices: Ref<VideoDevice[]>
+   selection: VideoSelection
+   active: ComputedRef<boolean> | Ref<boolean>
++  limitTo1080p?: ComputedRef<boolean>
+   listenForStreamEvents?: boolean
+   preferredFormat?: (device: VideoDevice) => string | undefined
+ }
+@@ -40,6 +41,7 @@ export function useVideoDeviceConfiguration(options: Options) {
+     )?.resolutions ?? []
+     const merged = new Map<string, VideoResolution>()
+     for (const resolution of resolutions) {
++      if (options.limitTo1080p?.value && (resolution.width !== 1920 || resolution.height !== 1080)) continue
+       const key = `${resolution.width}x${resolution.height}`
+       const current = merged.get(key)
+       if (!current) {
+@@ -138,7 +140,7 @@ export function useVideoDeviceConfiguration(options: Options) {
+     }
+     syncPolling()
+   })
+-  watch(() => options.selection.format.value, chooseResolution)
++  watch(availableResolutions, chooseResolution)
+   watch(() => options.selection.resolution.value, chooseFps)
+   watch([() => options.active.value, isSourceFollowing], syncPolling)
+ 
+diff --git a/web/src/composables/useWebRTC.ts b/web/src/composables/useWebRTC.ts
+index e5e4997a26000104dbb14c865473e2553d9781e7..85738334f2959b1e55cf07dfc27e496e758f814e 100644
+--- a/web/src/composables/useWebRTC.ts
++++ b/web/src/composables/useWebRTC.ts
+@@ -485,35 +485,35 @@ async function connect(): Promise<boolean> {
+ 
+       void flushPendingIceCandidates()
+ 
+-      const connectionTimeout = 5000
+-      const iceConnectedTimeout = 12000
++      const iceTimeout = 10_000
++      const dtlsTimeout = 30_000
+       const pollInterval = 100
++      const started = performance.now()
++      const connectingPeer = peerConnection
++      let iceConnectedAt: number | undefined
+       let waited = 0
+-      setConnectStage('waiting_connection', {
+-        sessionId,
+-        connectionTimeout,
+-        iceConnectedTimeout,
+-        pollInterval,
+-      })
+-
+-      while (peerConnection) {
+-        const pcState = peerConnection.connectionState
+-        const iceState = peerConnection.iceConnectionState
+-        const timeoutForState = iceState === 'connected' || iceState === 'completed'
+-          ? iceConnectedTimeout
+-          : connectionTimeout
+-        if (waited >= timeoutForState) break
++      setConnectStage('waiting_connection', { sessionId, iceTimeout, dtlsTimeout, pollInterval })
+ 
++      while (peerConnection === connectingPeer && !abortController.signal.aborted) {
++        const now = performance.now()
++        waited = Math.round(now - started)
++        const pcState = connectingPeer.connectionState
++        const iceState = connectingPeer.iceConnectionState
+         if (pcState === 'connected') {
+           setConnectStage('connected', { sessionId, waited })
+           isConnecting = false
+           return true
+         }
+         if (pcState === 'failed' || pcState === 'closed') {
+-          throw new Error('Connection failed during ICE negotiation')
++          throw new Error('Connection failed during ICE/DTLS negotiation')
++        }
++        if (iceState === 'connected' || iceState === 'completed') {
++          iceConnectedAt ??= now
+         }
++        // A transient ICE disconnect must not reset or shorten the DTLS deadline.
++        const deadline = iceConnectedAt === undefined ? started + iceTimeout : iceConnectedAt + dtlsTimeout
++        if (now >= deadline) break
+         await new Promise(resolve => setTimeout(resolve, pollInterval))
+-        waited += pollInterval
+       }
+ 
+       videoDebugLog('WebRTC connect timed out waiting for ICE/DTLS', {
+@@ -524,7 +524,7 @@ async function connect(): Promise<boolean> {
+         iceGatheringState: peerConnection?.iceGatheringState,
+         signalingState: peerConnection?.signalingState,
+       })
+-      throw new Error('Connection timeout waiting for ICE negotiation')
++      throw new Error('Connection timeout waiting for ICE/DTLS negotiation')
+     } catch (err) {
+       if (abortController.signal.aborted) {
+         isConnecting = false
+diff --git a/web/src/i18n/en-US.ts b/web/src/i18n/en-US.ts
+index 90d044e8913abfe7c13764bb7729f84363e96c72..a5ca43f55db0288a3bdebe9cd9fc56ce34b0884a 100644
+--- a/web/src/i18n/en-US.ts
++++ b/web/src/i18n/en-US.ts
+@@ -233,6 +233,20 @@ export default {
+     disconnected: 'Disconnected',
+     error: 'Error',
+   },
++  videoPipeline: {
++    title: "Video pipeline",
++    hybrid: "High-speed hybrid",
++    hybridDetail: "Three asynchronous CPU JPEG decoders + VEPU1 hardware encoding",
++    hardware: "Full hardware",
++    hardwareDetail: "VDPU1+PP hardware decoding + VEPU1 hardware encoding",
++    raw: "Raw passthrough",
++    rawDetail: "Raw YUV skips decoding and goes to VEPU1",
++    rawActive: "Raw passthrough is active for {format}.",
++    zeroCopy: "Zero-copy DMA-BUF import",
++    stagingCopy: "One copy into a fixed buffer pool",
++    saveFailed: "Could not save video pipeline mode",
++    bitrateSaveFailed: "Could not save bitrate preset",
++  },
+   actionbar: {
+     muted: 'Muted',
+     more: 'More actions',
+diff --git a/web/src/i18n/zh-CN.ts b/web/src/i18n/zh-CN.ts
+index 7c292fcc959dd59af974d0c7457ff530977b115d..1754ae2dbaf0ad592231c4432f0824fa57a3467a 100644
+--- a/web/src/i18n/zh-CN.ts
++++ b/web/src/i18n/zh-CN.ts
+@@ -233,6 +233,20 @@ export default {
+     disconnected: '已断开',
+     error: '错误',
+   },
++  videoPipeline: {
++    title: "视频管线模式",
++    hybrid: "混合高速模式",
++    hybridDetail: "CPU 三核异步软解 + VEPU1 硬编",
++    hardware: "全硬件节能模式",
++    hardwareDetail: "VDPU1+PP 硬解 + VEPU1 硬编",
++    raw: "原始流直通模式",
++    rawDetail: "原始 YUV 跳过解码，交给 VEPU1 硬编",
++    rawActive: "当前输入为 {format}，已自动启用原始流直通。",
++    zeroCopy: "DMA-BUF 零拷贝",
++    stagingCopy: "固定缓冲池拷贝一次",
++    saveFailed: "未能保存视频管线模式",
++    bitrateSaveFailed: "未能保存码率档位",
++  },
+   actionbar: {
+     muted: '已静音',
+     more: '更多操作',
+diff --git a/web/src/stores/config.ts b/web/src/stores/config.ts
+index 349f792aafa98e5a84ce876fa14621d24748c1fc..6d24a669f8b5cb57d5216cc5bd58c399797f4e5b 100644
+--- a/web/src/stores/config.ts
++++ b/web/src/stores/config.ts
+@@ -1,4 +1,5 @@
+ import { defineStore } from 'pinia'
++import { ref } from 'vue'
+ import { createConfigResource, createRequestState } from '@/lib/configResource'
+ import {
+   authConfigApi,
+@@ -135,6 +136,17 @@ export const useConfigStore = defineStore('config', () => {
+     return response
+   }
+ 
++  const videoPipelineApplying = ref(false)
++  async function updateVideoPipeline(mode: NonNullable<StreamConfigUpdate['video_pipeline']>) {
++    if (videoPipelineApplying.value) return
++    videoPipelineApplying.value = true
++    try {
++      await updateStream({ video_pipeline: mode })
++    } finally {
++      videoPipelineApplying.value = false
++    }
++  }
++
+   async function updateStream(update: StreamConfigUpdate) {
+     const response = await streamConfigApi.update(update)
+     stream.value = response
+@@ -254,6 +266,8 @@ export const useConfigStore = defineStore('config', () => {
+     updateMsd,
+     updateOtg,
+     updateStream,
++    updateVideoPipeline,
++    videoPipelineApplying,
+     updateWeb,
+     updateAtx,
+     updateRtsp,
+diff --git a/web/src/types/generated.ts b/web/src/types/generated.ts
+index e1470bbc63543a06c65ee75611538b14bbad5061..14cafc16509774c941eab754e3e8d3c188a4d4d9 100644
+--- a/web/src/types/generated.ts
++++ b/web/src/types/generated.ts
+@@ -654,11 +654,18 @@ export interface RustDeskConfigUpdate {
+ 	device_password?: string;
+ }
+ 
++export type VideoPipelineMode = "hybrid" | "hardware" | "raw";
++
+ /** Stream configuration response */
+ export interface StreamConfigResponse {
+ 	mode: StreamMode;
+ 	encoder: EncoderType;
+ 	bitrate_preset: BitratePreset;
++	video_pipeline: VideoPipelineMode;
++	video_pipeline_supported: boolean;
++	effective_video_pipeline?: VideoPipelineMode | null;
++	actual_input_format?: string | null;
++	raw_zero_copy?: boolean | null;
+ 	/** Whether public ICE servers are available (compile-time decision) */
+ 	has_public_ice_servers: boolean;
+ 	/** Whether public ICE servers are currently in use (when STUN/TURN are unset) */
+@@ -673,6 +680,7 @@ export interface StreamConfigUpdate {
+ 	mode?: StreamMode;
+ 	encoder?: EncoderType;
+ 	bitrate_preset?: BitratePreset;
++	video_pipeline?: VideoPipelineMode;
+ 	/**
+ 	 * STUN server URL (e.g., "stun:stun.l.google.com:19302")
+ 	 * Leave empty to use public ICE servers
+diff --git a/web/src/views/ConsoleView.vue b/web/src/views/ConsoleView.vue
+index 15faa6a6eaa744495aa27f7628b0465fd993d630..6c96d374c6baf2ef3afc06b47cc6053533bfb11f 100644
+--- a/web/src/views/ConsoleView.vue
++++ b/web/src/views/ConsoleView.vue
+@@ -1246,6 +1246,10 @@ function handleStreamModeSwitching(data: { transition_id: string; to_mode: strin
+ }
+ 
+ function handleStreamStateChanged(data: StreamStateChangedEventData) {
++  if (data?.kind === 'audio' || isAudioDeviceLostStateReason(data?.reason)) {
++    return
++  }
++
+   videoDebugLog('Stream state changed event', {
+     data,
+     videoMode: videoMode.value,
+@@ -2063,16 +2067,13 @@ function handleHidError(_error: any, _operation: string) {
+ }
+ 
+ async function transmitKeyboardEvent(type: 'down' | 'up', key: CanonicalKey, modifier?: number) {
+-  if (videoMode.value !== 'mjpeg' && webrtc.dataChannelReady.value) {
+-    const event: HidKeyboardEvent = {
+-      type: type === 'down' ? 'keydown' : 'keyup',
+-      key,
+-      modifier,
+-    }
+-    const sent = webrtc.sendKeyboard(event)
+-    if (sent) return
++  // Keep the entire key sequence on the reliable HID WebSocket.
++  const event: HidKeyboardEvent = {
++    type: type === 'down' ? 'keydown' : 'keyup',
++    key,
++    modifier,
+   }
+-  await hidApi.keyboard(type, key, modifier)
++  await hidWs.sendKeyboard(event)
+ }
+ 
+ function sendKeyboardEvent(type: 'down' | 'up', key: CanonicalKey, modifier?: number) {
+@@ -2119,7 +2120,10 @@ watch(hidStatus, status => {
+   if (status !== 'connected') shortcutController?.abort(new Error('HID disconnected'))
+ }, { flush: 'sync' })
+ watch([hidWs.connected, hidWs.networkError, hidWs.hidUnavailable], ([connected, error, unavailable]) => {
+-  if (!connected || error || unavailable) shortcutController?.abort(new Error('HID WebSocket disconnected'))
++  if (connected && !error && !unavailable) return
++  shortcutController?.abort(new Error('HID WebSocket disconnected'))
++  pressedKeys.value = []
++  activeModifierMask.value = 0
+ }, { flush: 'sync' })
+ watch([videoMode, consoleLayout], cancelShortcut, { flush: 'sync' })
+ 
+@@ -2195,9 +2199,8 @@ function handleKeyDown(e: KeyboardEvent) {
+     return
+   }
+ 
+-  if (!pressedKeys.value.includes(canonicalKey)) {
+-    pressedKeys.value = [...pressedKeys.value, canonicalKey]
+-  }
++  if (!hidWs.connected.value || pressedKeys.value.includes(canonicalKey)) return
++  pressedKeys.value = [...pressedKeys.value, canonicalKey]
+ 
+   const modifierMask = updateModifierMaskForKey(activeModifierMask.value, canonicalKey, true)
+   activeModifierMask.value = modifierMask
+@@ -2884,6 +2887,11 @@ function handleFullscreenChange() {
+ function handleBlur() {
+   cancelShortcut()
+   resetTouchInput()
++  let modifierMask = activeModifierMask.value
++  for (const key of pressedKeys.value) {
++    modifierMask = updateModifierMaskForKey(modifierMask, key, false)
++    sendKeyboardEvent('up', key, modifierMask)
++  }
+   pressedKeys.value = []
+   activeModifierMask.value = 0
+   if (pressedMouseButton.value !== null) {
+diff --git a/web/src/views/SettingsView.vue b/web/src/views/SettingsView.vue
+index c207eb953c8ab72d7546ad049881e86459e2aaa2..016bcfcf2ac3809754ddacfaf8063438da6bda4b 100644
+--- a/web/src/views/SettingsView.vue
++++ b/web/src/views/SettingsView.vue
+@@ -16,6 +16,7 @@ import { toast } from 'vue-sonner'
+ import { ApiError } from '@/api/request'
+ import { useSystemStore } from '@/stores/system'
+ import { useConfigStore } from '@/stores/config'
++import VideoPipelineSelector from '@/components/VideoPipelineSelector.vue'
+ import { useAuthStore } from '@/stores/auth'
+ import {
+   authApi,
+@@ -1351,6 +1352,7 @@ const videoConfiguration = useVideoDeviceConfiguration({
+     fps: videoFpsSelection,
+   },
+   active: computed(() => activeSection.value === 'video'),
++  limitTo1080p: computed(() => configStore.stream?.video_pipeline_supported === true),
+   listenForStreamEvents: true,
+   preferredFormat: (device) =>
+     device.formats.find(
+@@ -2901,8 +2903,13 @@ watch(isWindows, () => {
+               </CardContent>
+             </Card>
+ 
++            <Card v-if="configStore.stream?.video_pipeline_supported">
++              <CardContent class="pt-6">
++                <VideoPipelineSelector />
++              </CardContent>
++            </Card>
+             <!-- Encoder Settings -->
+-            <Card>
++            <Card v-else>
+               <CardHeader class="settings-card-heading"
+                 ><CardTitle :help="t('settings.encoderBackendDesc')">{{
+                   t('settings.encoderBackend')

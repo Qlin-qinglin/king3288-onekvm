@@ -1,0 +1,11 @@
+[Unit]
+Description=Check King3288 HDMI bridge state
+ConditionPathExists=/sys/bus/i2c/devices/3-000f/driver
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=8s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

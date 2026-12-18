@@ -1,0 +1,4 @@
+[Service]
+Environment=ONE_KVM_RKISP_DMABUF=1
+ExecStart=
+ExecStart=/usr/local/lib/one-kvm/one-kvm-king3288 -a 127.0.0.1 -p 8081

@@ -1,0 +1,80 @@
+/dts-v1/;
+/plugin/;
+
+/* GPIO0 is assigned phandle 0x100 by the FIT builder. */
+&{/} {
+    dvp_power: regulator-camera-dvp {
+        compatible = "regulator-fixed";
+        regulator-name = "vcc18_dvp";
+        regulator-min-microvolt = <1800000>;
+        regulator-max-microvolt = <1800000>;
+        gpio = <0x100 17 0>;
+        enable-active-high;
+        regulator-boot-on;
+        regulator-always-on;
+        startup-delay-us = <100000>;
+    };
+
+    tc358743_clock: camera-bridge-refclk {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <27000000>;
+    };
+};
+
+&{/i2c@ff150000} {
+    status = "okay";
+    clock-frequency = <100000>;
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    hdmi-bridge@f {
+        compatible = "toshiba,tc358743";
+        reg = <0x0f>;
+        clocks = <&tc358743_clock>;
+        clock-names = "refclk";
+        port {
+            bridge_out: endpoint {
+                bus-type = <4>;
+                remote-endpoint = <&csi_in>;
+                clock-lanes = <0>;
+                data-lanes = <1 2>;
+                link-frequencies = /bits/ 64 <297000000>;
+            };
+        };
+    };
+};
+
+&{/syscon@ff770000/mipi-phy-rx0} {
+    status = "okay";
+    ports {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        port@0 {
+            reg = <0>;
+            csi_in: endpoint {
+                remote-endpoint = <&bridge_out>;
+                data-lanes = <1 2>;
+            };
+        };
+        port@1 {
+            reg = <1>;
+            csi_out: endpoint {
+                remote-endpoint = <&isp_in>;
+            };
+        };
+    };
+};
+
+&{/rkisp1@ff910000} {
+    status = "okay";
+    port {
+        isp_in: endpoint {
+            remote-endpoint = <&csi_out>;
+        };
+    };
+};
+
+&{/iommu@ff914000} {
+    status = "okay";
+};

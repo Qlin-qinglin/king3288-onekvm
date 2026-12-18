@@ -1,0 +1,37 @@
+/dts-v1/;
+
+/ {
+    description = "King3288 TC358743 CSI capture trial";
+    #address-cells = <1>;
+
+    images {
+        kernel {
+            description = "Linux ARMv7 csi-zImage";
+            data = /incbin/("csi-zImage");
+            type = "kernel";
+            arch = "arm";
+            os = "linux";
+            compression = "none";
+            load = <0x02000000>;
+            entry = <0x02000000>;
+            hash-1 { algo = "sha256"; };
+        };
+        fdt {
+            description = "Rongpin King3288 device tree";
+            data = /incbin/("csi-capture.dtb");
+            type = "flat_dt";
+            arch = "arm";
+            compression = "none";
+            hash-1 { algo = "sha256"; };
+        };
+    };
+
+    configurations {
+        default = "king3288";
+        king3288 {
+            description = "Rongpin King3288";
+            kernel = "kernel";
+            fdt = "fdt";
+        };
+    };
+};

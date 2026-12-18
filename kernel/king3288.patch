@@ -1,0 +1,839 @@
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index c097459164389af0c360f929bd5b47413c6d305e..239e8d9f36643b30d6356f0c8012faf00ca9a636 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -217,9 +217,7 @@ machine-$(CONFIG_ARCH_ORION5X)		+= orion5x
+ machine-$(CONFIG_ARCH_PXA)		+= pxa
+ machine-$(CONFIG_ARCH_QCOM)		+= qcom
+ machine-$(CONFIG_ARCH_REALTEK)		+= realtek
+-ifndef CONFIG_ARM_PSCI
+ machine-$(CONFIG_ARCH_ROCKCHIP)		+= rockchip
+-endif
+ machine-$(CONFIG_ARCH_RPC)		+= rpc
+ machine-$(CONFIG_PLAT_SAMSUNG)		+= s3c
+ machine-$(CONFIG_ARCH_S5PV210)		+= s5pv210
+diff --git a/arch/arm/boot/dts/rockchip/rk3288-king3288.dts b/arch/arm/boot/dts/rockchip/rk3288-king3288.dts
+new file mode 100644
+index 0000000000000000000000000000000000000000..568f778c1879af17cb3be266a92c975cb00f76c0
+--- /dev/null
++++ b/arch/arm/boot/dts/rockchip/rk3288-king3288.dts
+@@ -0,0 +1,441 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/dts-v1/;
++#include "rk3288.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++	model = "Rongpin King3288";
++	compatible = "rongpin,king3288", "rockchip,rk3288";
++
++	aliases {
++		ethernet0 = &gmac;
++		mmc0 = &emmc;
++		mmc1 = &sdmmc;
++        mmc2 = &sdio0;
++		serial2 = &uart2;
++	};
++
++	chosen {
++		stdout-path = "serial2:115200n8";
++	};
++
++	ext_gmac: external-gmac-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <125000000>;
++		clock-output-names = "ext_gmac";
++	};
++
++	vcc_sys: regulator-system {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_sys";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		regulator-always-on;
++	};
++
++	vcc_phy: regulator-phy {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_phy";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	vcc_sd: regulator-sd {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_sd";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&sdmmc_power_en>;
++		gpio = <&gpio7 RK_PB3 GPIO_ACTIVE_LOW>;
++		regulator-boot-on;
++		vin-supply = <&vcc_io>;
++		startup-delay-us = <100000>;
++	};
++};
++
++&i2c0 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	vdd_cpu: regulator@40 {
++		compatible = "silergy,syr827";
++		reg = <0x40>;
++		fcs,suspend-voltage-selector = <1>;
++		regulator-name = "vdd_cpu";
++		regulator-min-microvolt = <850000>;
++		regulator-max-microvolt = <1350000>;
++		regulator-enable-ramp-delay = <300>;
++		regulator-ramp-delay = <8000>;
++		regulator-always-on;
++		regulator-boot-on;
++		vin-supply = <&vcc_sys>;
++	};
++
++	pmic@5a {
++		compatible = "active-semi,act8846";
++		reg = <0x5a>;
++		vp1-supply = <&vcc_sys>;
++		vp2-supply = <&vcc_sys>;
++		vp3-supply = <&vcc_sys>;
++		vp4-supply = <&vcc_sys>;
++		inl1-supply = <&vcc_io>;
++		inl2-supply = <&vcc_sys>;
++		inl3-supply = <&vcc_20>;
++
++		regulators {
++			REG1 {
++				regulator-name = "vcc_ddr";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++				regulator-always-on;
++			};
++
++			vcc_io: REG2 {
++				regulator-name = "vcc_io";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++			};
++
++			REG3 {
++				regulator-name = "vdd_log";
++				regulator-min-microvolt = <1100000>;
++				regulator-max-microvolt = <1100000>;
++				regulator-always-on;
++			};
++
++			vcc_20: REG4 {
++				regulator-name = "vcc_20";
++				regulator-min-microvolt = <2000000>;
++				regulator-max-microvolt = <2000000>;
++				regulator-always-on;
++			};
++
++			vccio_sd: REG5 {
++				regulator-name = "vccio_sd";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++			};
++
++			REG6 {
++				regulator-name = "vdd10_lcd";
++				regulator-min-microvolt = <1000000>;
++				regulator-max-microvolt = <1000000>;
++				regulator-always-on;
++			};
++
++			REG7 {
++				regulator-name = "vcca_codec";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-always-on;
++			};
++
++			REG8 {
++				regulator-name = "vcca_tp";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++			};
++
++			REG9 {
++				regulator-name = "vccio_pmu";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-always-on;
++			};
++
++			REG10 {
++				regulator-name = "vdd_10";
++				regulator-min-microvolt = <1000000>;
++				regulator-max-microvolt = <1000000>;
++				regulator-always-on;
++			};
++
++			vcc_18: REG11 {
++				regulator-name = "vcc_18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++			};
++
++			REG12 {
++				regulator-name = "vcc18_lcd";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-always-on;
++			};
++		};
++	};
++};
++
++&cpu0 {
++	cpu-supply = <&vdd_cpu>;
++};
++
++&cpu1 {
++	cpu-supply = <&vdd_cpu>;
++};
++
++&cpu2 {
++	cpu-supply = <&vdd_cpu>;
++};
++
++&cpu3 {
++	cpu-supply = <&vdd_cpu>;
++};
++
++&uart2 {
++	status = "okay";
++};
++
++&hdmi {
++	pinctrl-names = "default", "unwedge";
++	pinctrl-0 = <&hdmi_ddc>;
++	pinctrl-1 = <&hdmi_ddc_unwedge>;
++	status = "okay";
++};
++
++&hdmi_in_vopl {
++	status = "disabled";
++};
++
++&vopb {
++	status = "okay";
++};
++
++&vopb_mmu {
++	status = "okay";
++};
++
++&emmc {
++	bus-width = <8>;
++	cap-mmc-highspeed;
++	non-removable;
++	pinctrl-names = "default";
++	pinctrl-0 = <&emmc_clk &emmc_cmd &emmc_pwr &emmc_bus8>;
++	status = "okay";
++};
++
++&sdmmc {
++	bus-width = <4>;
++	cap-sd-highspeed;
++	disable-wp;
++	no-1-8-v;
++	pinctrl-names = "default";
++	pinctrl-0 = <&sdmmc_clk &sdmmc_cmd &sdmmc_cd &sdmmc_bus4>;
++	vmmc-supply = <&vcc_sd>;
++	vqmmc-supply = <&vccio_sd>;
++	status = "okay";
++};
++
++&gmac {
++	assigned-clocks = <&cru SCLK_MAC>;
++	assigned-clock-parents = <&ext_gmac>;
++	clock_in_out = "input";
++	phy-mode = "rgmii";
++	phy-supply = <&vcc_phy>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&rgmii_pins &phy_reset>;
++	snps,reset-active-low;
++	snps,reset-delays-us = <0 10000 50000>;
++	snps,reset-gpio = <&gpio4 RK_PA7 GPIO_ACTIVE_LOW>;
++	tx_delay = <0x30>;
++	rx_delay = <0x10>;
++	status = "okay";
++};
++
++&pinctrl {
++	sdmmc {
++		sdmmc_power_en: sdmmc-power-en {
++			rockchip,pins = <7 RK_PB3 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++	};
++
++	ethernet {
++		phy_reset: phy-reset {
++			rockchip,pins = <4 RK_PA7 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++	};
++};
++
++&tsadc {
++	status = "okay";
++};
++
++&usbphy {
++	status = "okay";
++};
++
++&usb_host0_ehci {
++	status = "okay";
++};
++
++&usb_host0_ohci {
++	status = "okay";
++};
++
++&usb_host1 {
++	status = "okay";
++};
++
++&usb_otg {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++
++/ {
++    /delete-node/ psci;
++    /delete-node/ rockchip-suspend;
++    firmware {
++        /delete-node/ optee;
++    };
++};
++
++&vpu { status = "disabled"; };
++&mpp_srv { status = "okay"; };
++&vepu { status = "okay"; };
++&vdpu { status = "okay"; };
++&vpu_mmu { status = "okay"; };
++
++/ {
++    display-subsystem {
++        route {
++            route-hdmi {
++                status = "okay";
++                connect = <&vopb_out_hdmi>;
++            };
++        };
++    };
++};
++
++/ {
++    sdio_pwrseq: sdio-pwrseq {
++        compatible = "mmc-pwrseq-simple";
++        pinctrl-names = "default";
++        pinctrl-0 = <&wifi_enable>;
++        reset-gpios = <&gpio4 RK_PD4 GPIO_ACTIVE_LOW>;
++        post-power-on-delay-ms = <200>;
++    };
++};
++
++&pinctrl {
++    sdio0 {
++        wifi_enable: wifi-enable-h {
++            rockchip,pins = <4 RK_PD4 RK_FUNC_GPIO &pcfg_pull_none>;
++        };
++    };
++};
++
++&sdio0 {
++    #address-cells = <1>;
++    #size-cells = <0>;
++    bus-width = <4>;
++    max-frequency = <25000000>;
++    cap-sdio-irq;
++    keep-power-in-suspend;
++    non-removable;
++    no-sd;
++    no-mmc;
++    mmc-pwrseq = <&sdio_pwrseq>;
++    pinctrl-names = "default";
++    pinctrl-0 = <&sdio0_bus4 &sdio0_cmd &sdio0_clk>;
++    vmmc-supply = <&vcc_io>;
++    vqmmc-supply = <&vcc_18>;
++    status = "okay";
++
++    wifi@1 {
++        reg = <1>;
++        compatible = "brcm,bcm4329-fmac";
++        interrupt-parent = <&gpio4>;
++        interrupts = <RK_PD6 IRQ_TYPE_LEVEL_HIGH>;
++        interrupt-names = "host-wake";
++    };
++};
++
++&i2c0 {
++    board_rtc: rtc@51 {
++        compatible = "haoyu,hym8563";
++        reg = <0x51>;
++        #clock-cells = <0>;
++        clock-output-names = "xin32k";
++    };
++};
++
++&tsadc {
++    assigned-clock-parents = <&board_rtc>;
++};
++
++/ {
++    cpus {
++        enable-method = "rockchip,rk3066-smp";
++        rockchip,pmu = <&pmu>;
++    };
++
++    king3288_cpu_opp: opp-table-king3288 {
++        compatible = "operating-points-v2";
++        opp-shared;
++        opp-126000000 {
++            opp-hz = /bits/ 64 <126000000>;
++            opp-microvolt = <900000>;
++        };
++        opp-216000000 {
++            opp-hz = /bits/ 64 <216000000>;
++            opp-microvolt = <900000>;
++        };
++        opp-312000000 {
++            opp-hz = /bits/ 64 <312000000>;
++            opp-microvolt = <900000>;
++        };
++        opp-408000000 {
++            opp-hz = /bits/ 64 <408000000>;
++            opp-microvolt = <900000>;
++        };
++        opp-600000000 {
++            opp-hz = /bits/ 64 <600000000>;
++            opp-microvolt = <900000>;
++        };
++        opp-696000000 {
++            opp-hz = /bits/ 64 <696000000>;
++            opp-microvolt = <950000>;
++        };
++        opp-816000000 {
++            opp-hz = /bits/ 64 <816000000>;
++            opp-microvolt = <1000000>;
++        };
++        opp-1008000000 {
++            opp-hz = /bits/ 64 <1008000000>;
++            opp-microvolt = <1050000>;
++        };
++        opp-1200000000 {
++            opp-hz = /bits/ 64 <1200000000>;
++            opp-microvolt = <1100000>;
++        };
++        opp-1416000000 {
++            opp-hz = /bits/ 64 <1416000000>;
++            opp-microvolt = <1200000>;
++        };
++    };
++};
++
++&cpu0 {
++    /delete-property/ enable-method;
++    operating-points-v2 = <&king3288_cpu_opp>;
++};
++&cpu1 {
++    /delete-property/ enable-method;
++    operating-points-v2 = <&king3288_cpu_opp>;
++};
++&cpu2 {
++    /delete-property/ enable-method;
++    operating-points-v2 = <&king3288_cpu_opp>;
++};
++&cpu3 {
++    /delete-property/ enable-method;
++    operating-points-v2 = <&king3288_cpu_opp>;
++};
+diff --git a/arch/arm/include/asm/dma-iommu.h b/arch/arm/include/asm/dma-iommu.h
+index 2ce4c5683e6d3cfae6116b359e1f09dbd101b400..ac1e8d6dacdfd2a6ab8d0d3de5b0926df4e03856 100644
+--- a/arch/arm/include/asm/dma-iommu.h
++++ b/arch/arm/include/asm/dma-iommu.h
+@@ -21,6 +21,7 @@ struct dma_iommu_mapping {
+ 
+ 	spinlock_t		lock;
+ 	struct kref		kref;
++	unsigned int		shared_setup_users;
+ };
+ 
+ struct dma_iommu_mapping *
+diff --git a/arch/arm/mach-rockchip/Makefile b/arch/arm/mach-rockchip/Makefile
+index ca8883d34b107d7bd6c62f02a617fd68542de5c9..8015e0bdef67a9b32306d2210679064c2e180966 100644
+--- a/arch/arm/mach-rockchip/Makefile
++++ b/arch/arm/mach-rockchip/Makefile
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ CFLAGS_platsmp.o := -march=armv7-a
+ 
++ifndef CONFIG_ARM_PSCI
+ obj-$(CONFIG_ARCH_ROCKCHIP) += rockchip.o
+ 
+ ifdef CONFIG_PM_SLEEP
+@@ -9,4 +10,6 @@ obj-$(CONFIG_CPU_RV1106) += rv1106_pm.o rv1106_sleep.o rkpm_helpers.o	\
+ 			    rkpm_uart.o rkpm_gicv2.o rockchip_hptimer.o
+ endif
+ 
++endif
++
+ obj-$(CONFIG_SMP) += headsmp.o platsmp.o
+diff --git a/arch/arm/mm/dma-mapping.c b/arch/arm/mm/dma-mapping.c
+index ef3ee02cfa553093798c2f2b3d032c983be3726f..818dfb0df1aa2ca5bc3387e16d17dc82572e9e5e 100644
+--- a/arch/arm/mm/dma-mapping.c
++++ b/arch/arm/mm/dma-mapping.c
+@@ -20,6 +20,8 @@
+ #include <linux/memblock.h>
+ #include <linux/slab.h>
+ #include <linux/iommu.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/io.h>
+ #include <linux/vmalloc.h>
+ #include <linux/sizes.h>
+@@ -1723,10 +1725,57 @@ void arm_iommu_detach_device(struct device *dev)
+ }
+ EXPORT_SYMBOL_GPL(arm_iommu_detach_device);
+ 
+-static void arm_setup_iommu_dma_ops(struct device *dev)
++/* The King3288 VEPU and VDPU have one hardware page table and IOVA space. */
++static DEFINE_MUTEX(king3288_vpu_mapping_lock);
++
++static bool king3288_vpu_shared_mapping(struct device *dev)
++{
++	return !dev->dma_range_map &&
++	       of_machine_is_compatible("rongpin,king3288") &&
++	       (of_device_is_compatible(dev->of_node, "rockchip,vpu-decoder-rk3288") ||
++		of_device_is_compatible(dev->of_node, "rockchip,vpu-encoder-v1"));
++}
++
++static int king3288_find_vpu_mapping(struct device *peer, void *data)
+ {
++	struct dma_iommu_mapping **found = data;
+ 	struct dma_iommu_mapping *mapping;
++
++	if (!king3288_vpu_shared_mapping(peer))
++		return 0;
++
++	mapping = to_dma_iommu_mapping(peer);
++	if (!mapping || !mapping->shared_setup_users ||
++	    mapping->domain != iommu_get_domain_for_dev(peer))
++		return 0;
++
++	*found = mapping;
++	return 1;
++}
++
++static void arm_setup_iommu_dma_ops(struct device *dev)
++{
++	struct dma_iommu_mapping *mapping = NULL;
++	struct iommu_group *group;
++	bool shared = king3288_vpu_shared_mapping(dev);
+ 	u64 dma_base = 0, size = 1ULL << 32;
++	int ret;
++
++	if (shared) {
++		mutex_lock(&king3288_vpu_mapping_lock);
++		group = iommu_group_get(dev);
++		if (group) {
++			iommu_group_for_each_dev(group, &mapping, king3288_find_vpu_mapping);
++			iommu_group_put(group);
++		}
++		if (mapping) {
++			kref_get(&mapping->kref);
++			mapping->shared_setup_users++;
++			to_dma_iommu_mapping(dev) = mapping;
++			dev_info(dev, "using shared RK3288 VPU DMA mapping\n");
++			goto set_ops;
++		}
++	}
+ 
+ 	if (dev->dma_range_map) {
+ 		dma_base = dma_range_map_min(dev->dma_range_map);
+@@ -1736,28 +1785,51 @@ static void arm_setup_iommu_dma_ops(struct device *dev)
+ 	if (IS_ERR(mapping)) {
+ 		pr_warn("Failed to create %llu-byte IOMMU mapping for device %s\n",
+ 				size, dev_name(dev));
+-		return;
++		goto unlock;
+ 	}
+ 
+-	if (__arm_iommu_attach_device(dev, mapping)) {
+-		pr_warn("Failed to attached device %s to IOMMU_mapping\n",
+-				dev_name(dev));
++	ret = __arm_iommu_attach_device(dev, mapping);
++	if (ret) {
++		dev_warn(dev, "failed to attach IOMMU DMA mapping: %d\n", ret);
+ 		arm_iommu_release_mapping(mapping);
+-		return;
++		goto unlock;
+ 	}
+ 
++	if (shared)
++		mapping->shared_setup_users = 1;
++
++set_ops:
+ 	set_dma_ops(dev, &iommu_ops);
++unlock:
++	if (shared)
++		mutex_unlock(&king3288_vpu_mapping_lock);
+ }
+ 
+ static void arm_teardown_iommu_dma_ops(struct device *dev)
+ {
+-	struct dma_iommu_mapping *mapping = to_dma_iommu_mapping(dev);
++	bool shared = king3288_vpu_shared_mapping(dev);
++	struct dma_iommu_mapping *mapping;
+ 
++	if (shared)
++		mutex_lock(&king3288_vpu_mapping_lock);
++
++	mapping = to_dma_iommu_mapping(dev);
+ 	if (!mapping)
+-		return;
++		goto unlock;
++
++	/* Detaching the group would also detach the other VPU engine. */
++	if (shared && --mapping->shared_setup_users) {
++		to_dma_iommu_mapping(dev) = NULL;
++		arm_iommu_release_mapping(mapping);
++		goto unlock;
++	}
+ 
+ 	arm_iommu_detach_device(dev);
+ 	arm_iommu_release_mapping(mapping);
++
++unlock:
++	if (shared)
++		mutex_unlock(&king3288_vpu_mapping_lock);
+ }
+ 
+ #else
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+index e9d994758d6cff56c7900fde40fe2a803a3f9107..92934a44c9c8a74855104387154169cf146cc210 100644
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -16,6 +16,7 @@
+  * platforms using "operating-points" (V1) property.
+  */
+ static const struct of_device_id allowlist[] __initconst = {
++	{ .compatible = "rongpin,king3288", },
+ 	{ .compatible = "allwinner,sun4i-a10", },
+ 	{ .compatible = "allwinner,sun5i-a10s", },
+ 	{ .compatible = "allwinner,sun5i-a13", },
+diff --git a/drivers/gpio/gpio-rockchip.c b/drivers/gpio/gpio-rockchip.c
+index 8b48cbcb0396a44045f42c3d09a8f7a682d59586..07654d128a36d76c83149b00659b5bdf3cc5e3cd 100644
+--- a/drivers/gpio/gpio-rockchip.c
++++ b/drivers/gpio/gpio-rockchip.c
+@@ -1203,7 +1203,7 @@ static int rockchip_gpio_probe(struct platform_device *pdev)
+ 		struct gpio_chip *gc = &bank->gpio_chip;
+ 
+ 		ret = gpiochip_add_pin_range(gc, dev_name(pctldev->dev), 0,
+-					     gc->base, gc->ngpio);
++					     bank->pin_base, gc->ngpio);
+ 		if (ret) {
+ 			dev_err(bank->dev, "Failed to add pin range\n");
+ 			goto err_unlock;
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c
+index a943aacce9b6503bc6f5b3c111d9f17aad1c732a..ac66482f60e578eee7620719d45774afba0ae253 100644
+--- a/drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi-rockchip.c
+@@ -2074,7 +2074,7 @@ static int dw_hdmi_encoder_late_register(struct drm_encoder *encoder)
+ 	 * HDMI debugfs directory (/sys/kernel/debug/dri/0/hdmiX/) to the
+ 	 * PHY driver via phy->debugfs.
+ 	 */
+-	if (!hdmi->phy->debugfs)
++	if (hdmi->phy && !hdmi->phy->debugfs)
+ 		hdmi->phy->debugfs = dw_hdmi_register_debugfs(hdmi->hdmi);
+ 	dw_hdmi_phy_init(hdmi->hdmi);
+ 
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index 8b7ac21fb4fdfad4304daaaf3f538541d44a046c..9290d84733ac97532444ea1f78042abedcc46b08 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -33,6 +33,10 @@
+ #include <linux/sched/mm.h>
+ #include <linux/msi.h>
+ 
++#ifdef CONFIG_ARM_DMA_USE_IOMMU
++#include <asm/dma-iommu.h>
++#endif
++
+ #include "dma-iommu.h"
+ #include "iommu-priv.h"
+ 
+@@ -3110,6 +3114,19 @@ out_unlock:
+ 	return ret ?: count;
+ }
+ 
++static bool iommu_uses_arm_shared_dma_mapping(struct device *dev,
++					     struct iommu_domain *domain)
++{
++#ifdef CONFIG_ARM_DMA_USE_IOMMU
++	struct dma_iommu_mapping *mapping = to_dma_iommu_mapping(dev);
++
++	return mapping && READ_ONCE(mapping->shared_setup_users) &&
++	       mapping->domain == domain;
++#else
++	return false;
++#endif
++}
++
+ /**
+  * iommu_device_use_default_domain() - Device driver wants to handle device
+  *                                     DMA through the kernel DMA API.
+@@ -3134,8 +3151,9 @@ int iommu_device_use_default_domain(struct device *dev)
+ 		goto unlock_out;
+ 	}
+ 	if (group->owner_cnt) {
+-		if (group->domain != group->default_domain || group->owner ||
+-		    !xa_empty(&group->pasid_array)) {
++		if ((group->domain != group->default_domain &&
++		     !iommu_uses_arm_shared_dma_mapping(dev, group->domain)) ||
++		    group->owner || !xa_empty(&group->pasid_array)) {
+ 			ret = -EBUSY;
+ 			goto unlock_out;
+ 		}
+diff --git a/drivers/media/i2c/tc358743.c b/drivers/media/i2c/tc358743.c
+index 6a023fe22635ad9c96cb2d7d7ecb6735161273a4..6bdd4387b2a9a5bd85737987bd7f038d21e29252 100644
+--- a/drivers/media/i2c/tc358743.c
++++ b/drivers/media/i2c/tc358743.c
+@@ -81,6 +81,8 @@ struct tc358743_state {
+ 	struct v4l2_ctrl *detect_tx_5v_ctrl;
+ 	struct v4l2_ctrl *audio_sampling_rate_ctrl;
+ 	struct v4l2_ctrl *audio_present_ctrl;
++	struct v4l2_ctrl *pixel_rate_ctrl;
++	s64 link_freq_menu;
+ 
+ 	struct delayed_work delayed_work_enable_hotplug;
+ 
+@@ -1565,6 +1567,8 @@ static int tc358743_s_dv_timings(struct v4l2_subdev *sd, unsigned int pad,
+ 	}
+ 
+ 	state->timings = *timings;
++	if (state->pixel_rate_ctrl)
++		v4l2_ctrl_s_ctrl_int64(state->pixel_rate_ctrl, timings->bt.pixelclock);
+ 
+ 	enable_stream(sd, false);
+ 	tc358743_set_pll(sd);
+@@ -2088,7 +2092,21 @@ static int tc358743_probe(struct i2c_client *client)
+ 	}
+ 
+ 	/* control handlers */
+-	v4l2_ctrl_handler_init(&state->hdl, 3);
++	v4l2_ctrl_handler_init(&state->hdl, 5);
++	state->pixel_rate_ctrl = v4l2_ctrl_new_std(&state->hdl, NULL,
++			V4L2_CID_PIXEL_RATE, 1, 165000000, 1, 25175000);
++	if (state->pixel_rate_ctrl)
++		state->pixel_rate_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	if (state->pdata.pll_prd) {
++		struct v4l2_ctrl *link_freq;
++
++		state->link_freq_menu = div_u64((u64)state->pdata.refclk_hz *
++				state->pdata.pll_fbd, 2 * state->pdata.pll_prd);
++		link_freq = v4l2_ctrl_new_int_menu(&state->hdl, NULL,
++				V4L2_CID_LINK_FREQ, 0, 0, &state->link_freq_menu);
++		if (link_freq)
++			link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	}
+ 
+ 	state->detect_tx_5v_ctrl = v4l2_ctrl_new_std(&state->hdl, NULL,
+ 			V4L2_CID_DV_RX_POWER_PRESENT, 0, 1, 0, 0);
+diff --git a/drivers/media/platform/rockchip/isp1/dev.c b/drivers/media/platform/rockchip/isp1/dev.c
+index f7b56871ad878fa03bc5e438cc1cb0813db854cf..60bb565c0fd24eed02fbdf3c57b1f1dade859fc8 100644
+--- a/drivers/media/platform/rockchip/isp1/dev.c
++++ b/drivers/media/platform/rockchip/isp1/dev.c
+@@ -167,7 +167,9 @@ static int __isp_pipeline_s_isp_clk(struct rkisp1_pipeline *p)
+ 	sd = p->subdevs[0];
+ 	for (i = 0; i < p->num_subdevs; i++) {
+ 		sd = p->subdevs[i];
+-		if (sd->entity.function == MEDIA_ENT_F_CAM_SENSOR)
++		if (sd->entity.function == MEDIA_ENT_F_CAM_SENSOR ||
++		    (sd->entity.function == MEDIA_ENT_F_VID_IF_BRIDGE &&
++		     sd->entity.num_pads == 1))
+ 			break;
+ 	}
+ 
+diff --git a/drivers/media/platform/rockchip/isp1/rkisp1.c b/drivers/media/platform/rockchip/isp1/rkisp1.c
+index 3ca5d8bdd60d6092d2aae6d85f2d3e0b600ef5b9..9eca8b0811a3977a9ef529c4114a2c3c1c94ab3e 100644
+--- a/drivers/media/platform/rockchip/isp1/rkisp1.c
++++ b/drivers/media/platform/rockchip/isp1/rkisp1.c
+@@ -119,7 +119,9 @@ static void get_remote_mipi_sensor(struct rkisp1_device *dev,
+ 
+ 	media_graph_walk_start(&graph, entity);
+ 	while ((entity = media_graph_walk_next(&graph))) {
+-		if (entity->function == MEDIA_ENT_F_CAM_SENSOR)
++		if (entity->function == MEDIA_ENT_F_CAM_SENSOR ||
++		    (entity->function == MEDIA_ENT_F_VID_IF_BRIDGE &&
++		     entity->num_pads == 1))
+ 			break;
+ 	}
+ 	mutex_unlock(&mdev->graph_mutex);
+@@ -931,6 +933,12 @@ static const struct ispsd_in_fmt rkisp1_isp_input_formats[] = {
+ 		.mipi_dt	= CIF_CSI2_DT_YUV422_8b,
+ 		.yuv_seq	= CIF_ISP_ACQ_PROP_YCRYCB,
+ 		.bus_width	= 8,
++	}, {
++		.mbus_code	= MEDIA_BUS_FMT_UYVY8_1X16,
++		.fmt_type	= FMT_YUV,
++		.mipi_dt	= CIF_CSI2_DT_YUV422_8b,
++		.yuv_seq	= CIF_ISP_ACQ_PROP_CBYCRY,
++		.bus_width	= 16,
+ 	}, {
+ 		.mbus_code	= MEDIA_BUS_FMT_UYVY8_2X8,
+ 		.fmt_type	= FMT_YUV,
+diff --git a/drivers/phy/rockchip/phy-rockchip-mipi-rx.c b/drivers/phy/rockchip/phy-rockchip-mipi-rx.c
+index 8f51efee559fb483f4215e2687bd7be81454df68..7341c9008fa309c13fa05fd13b5a3071eb26e337 100644
+--- a/drivers/phy/rockchip/phy-rockchip-mipi-rx.c
++++ b/drivers/phy/rockchip/phy-rockchip-mipi-rx.c
+@@ -982,8 +982,19 @@ static int mipidphy_get_set_fmt(struct v4l2_subdev *sd,
+ 	sensor = sd_to_sensor(priv, sensor_sd);
+ 	if (!sensor)
+ 		return -ENODEV;
+-	ret = v4l2_subdev_call(sensor_sd, pad, get_fmt, NULL, fmt);
+-	if (!ret && fmt->pad == 0)
++	{
++		struct v4l2_subdev_format remote_fmt = *fmt;
++		struct media_pad *remote;
++
++		remote = media_pad_remote_pad_first(&sd->entity.pads[MIPI_DPHY_RX_PAD_SINK]);
++		if (!remote)
++			return -ENODEV;
++		remote_fmt.pad = remote->index;
++		ret = v4l2_subdev_call(sensor_sd, pad, get_fmt, NULL, &remote_fmt);
++		if (!ret)
++			fmt->format = remote_fmt.format;
++	}
++	if (!ret && fmt->pad == MIPI_DPHY_RX_PAD_SINK)
+ 		sensor->format = fmt->format;
+ 	return ret;
+ }
+diff --git a/drivers/video/rockchip/mpp/mpp_iommu.c b/drivers/video/rockchip/mpp/mpp_iommu.c
+index c24d3810e3155c04a366af619f8ccc2afff5c200..76bc78b80d208add5f450c0eed33810ba56d7a18 100644
+--- a/drivers/video/rockchip/mpp/mpp_iommu.c
++++ b/drivers/video/rockchip/mpp/mpp_iommu.c
+@@ -543,7 +543,11 @@ mpp_iommu_probe(struct device *dev)
+ #ifdef CONFIG_ARM_DMA_USE_IOMMU
+ 	if (!iommu_group_default_domain(group)) {
+ 		mapping = to_dma_iommu_mapping(dev);
+-		WARN_ON(!mapping);
++		if (!mapping) {
++			dev_err(dev, "no ARM DMA mapping for MPP\n");
++			ret = -ENODEV;
++			goto err_put_group;
++		}
+ 		domain = mapping->domain;
+ 	}
+ #endif

@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover King3288 HDMI capture after a TC358743 reset
+ConditionPathExists=/sys/bus/i2c/devices/3-000f/driver
+After=one-kvm.service
+
+[Service]
+Type=oneshot
+RuntimeDirectory=king3288-csi
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/lib/king3288-csi/recover-csi-1080p30.sh
+TimeoutStartSec=35s
