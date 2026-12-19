@@ -1,0 +1,31 @@
+--- a/src/web/handlers/setup.rs
++++ b/src/web/handlers/setup.rs
+@@ -135,6 +135,14 @@
+     // Validate the selected HID configuration before creating the one-time account.
+     let hid_config = req.hid_config(&old_config.hid)?;
+ 
++    // King3288: serialize first-device selection with ordinary video updates.
++    // Acquire before creating the account so a busy lock cannot strand setup.
++    let video_guard = if req.video_device.is_some() {
++        Some(crate::runtime::try_apply_lock(&state.config_apply_locks.video, "video")?)
++    } else {
++        None
++    };
++
+     // Create single system user
+     state
+         .users
+@@ -189,6 +197,13 @@
+ 
+     // Apply the complete USB runtime configuration, including the MSD controller.
+     let new_config = state.config.get();
++    if let Some(_guard) = video_guard {
++        // The account is already committed. A disconnected source must not
++        // turn an otherwise successful one-time setup into a failed login.
++        if let Err(e) = crate::runtime::apply_video_config(&state, &new_config.video).await {
++            tracing::warn!("Initial video configuration saved but not applied: {}", e);
++        }
++    }
+     if let Err(e) = state.usb.apply_config(&old_config, &new_config).await {
+         tracing::warn!("Failed to apply USB config during setup: {}", e);
+     }
