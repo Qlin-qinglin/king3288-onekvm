@@ -1,4 +1,4 @@
-# King3288 · RC4 video1 安装与恢复
+# King3288 · RC4 power1 安装与恢复
 
 **候选版，仅供有 UART2 和恢复手段的同型号板测试。** 目标是荣品 King3288、RK3288、2 GiB RAM、7,818,182,656 字节 eMMC 用户区。镜像含引导区和分区表。板型、DRAM 或容量不同均未验证。请先阅读[验收与已知问题](TESTS.md)和[第三方声明](NOTICES.md)。
 
@@ -14,8 +14,8 @@ python3 docs/rc4/verify.py /path/to/downloads
 
 ~~~sh
 cd /path/to/downloads
-xz -dk king3288-rc4-video1.img.xz
-sha256sum -c king3288-rc4-video1.img.sha256
+xz -dk king3288-rc4-power1.img.xz
+sha256sum -c king3288-rc4-power1.img.sha256
 ~~~
 
 ## 首次写入
@@ -49,7 +49,7 @@ sudo systemctl enable --now ssh
 
 - TC358743 接好后等 EDID 就绪再开被控机。选择 rkisp1_selfpath（本次为 /dev/video1）、1920×1080、30 fps、H.264 WebRTC。板载 HDMI 输出接回自己的 CSI 输入属于诊断用途，可能需要重新探测显示器。实际部署由被控机输出 HDMI。
 - 首次使用虚拟键鼠前确认 OTG 连接的是预期主机。ATX 必须先核实光耦极性、引脚和目标机电源状态。参见[硬件说明](../hardware.md)。
-- 软件关机可能卡住或再次上电。通过串口确认文件系统已卸载并完成最终同步后再断电。若已重新进入系统，须重新走正常关机流程。
+- power1 在关机和重启进入 shutdown.target 前将 CPU 上限设为 600 MHz，正常运行沿用内核调频策略。硬件可能保持供电或再次启动。通过串口确认文件系统已卸载并完成最终同步后再断电。若已重新进入系统，须重新走正常关机流程。
 
 ## 构建与版本差异
 

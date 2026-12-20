@@ -59,7 +59,7 @@ with tarfile.open(root / "king3288-rc4-notices.tar.gz") as t:
     index = t.extractfile("notices-public/index.tsv").read().decode().splitlines()
     hashes = {r["sha256"] for r in csv.DictReader(index, delimiter="\t")}
 audit("king3288-rc4-notices.tar.gz", {"notices-public/texts/" + h: h for h in hashes})
-digest, raw = (root / "king3288-rc4-video1.img.sha256").read_text().split()
+digest, raw = (root / "king3288-rc4-power1.img.sha256").read_text().split()
 length = 0
 h = hashlib.sha256()
 with lzma.open(root / (raw + ".xz")) as f:

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Limit King3288 CPU clock for the final shutdown sequence
+DefaultDependencies=no
+RefuseManualStart=yes
+Before=shutdown.target
+After=one-kvm.service
+ConditionPathExists=/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec 'cd /sys/devices/system/cpu/cpufreq/policy0; grep -qw 600000 scaling_available_frequencies; echo 600000 > scaling_max_freq; sleep 0.2; test "$$(cat scaling_max_freq)" = 600000; echo "King3288 shutdown cap=600000 kHz current=$$(cat scaling_cur_freq) kHz"'
+StandardOutput=journal+console
+TimeoutStartSec=4s
+
+[Install]
+WantedBy=shutdown.target

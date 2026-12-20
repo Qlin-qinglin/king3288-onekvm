@@ -2,7 +2,7 @@
 
 荣品 King3288（RK3288、ARMv7）上的 OneKVM 适配，面向通过 HDMI 和 USB OTG 管理的电脑。这个仓库提供补丁、构建脚本、安装说明和实测记录。
 
-**RC4 video1 测试版**　[下载清单、刷写与首次登录](docs/rc4/README.md) · [验收范围与已知问题](docs/rc4/TESTS.md) · [源码与第三方声明](docs/rc4/NOTICES.md)。早期源码版的测试结果如下，不能替代候选镜像的验收记录。
+**RC4 power1 测试版**　[下载清单、刷写与首次登录](docs/rc4/README.md) · [验收范围与已知问题](docs/rc4/TESTS.md) · [源码与第三方声明](docs/rc4/NOTICES.md)。早期源码版的测试结果如下，不能替代候选镜像的验收记录。
 
 | 功能 | 验证范围 |
 | --- | --- |
